@@ -1,0 +1,72 @@
+Leyla: tone mappers that agree, and read the film's own peak.
+
+- tonemapx read a source's MaxCLL or mastering peak only while its peak was
+  unset, and its init had already set 1000 nits: a film graded to 4000
+  nits had every highlight above 1000 nits clipped. Only a stated peak is
+  set at init now.
+- ff_determine_signal_peak took a PQ source with no light-level metadata as
+  peaking at 10000 nits, so tonemap_cuda (which does read it) put a 203-nit
+  patch at luma 163 of 255 where tonemapx gave 212. Such a source is now
+  taken as graded on a 1000-nit display, as HLG already was.
+- tonemap_cuda linearised HLG as BT.2446 Method B (a 291-nit display), the
+  error 9004 fixes in tonemapx: HLG reference white came out a quarter dark.
+
+diff -ruN a/libavfilter/colorspace.c b/libavfilter/colorspace.c
+--- a/libavfilter/colorspace.c	2026-12-11 20:13:32.823485169 +0100
++++ b/libavfilter/colorspace.c	2026-12-11 20:13:32.867484896 +0100
+@@ -180,10 +180,13 @@
+             peak = av_q2d(metadata->max_luminance) / REFERENCE_WHITE;
+     }
+ 
+-    // For untagged source, use peak of 10000 if SMPTE ST.2084
+-    // otherwise assume HLG with reference display peak 1000.
++    // Leyla: a source that states neither MaxCLL nor its mastering display
++    // is taken as graded on a 1000-nit display, PQ as HLG. 10000 nits (the
++    // format's ceiling, the old PQ default) compressed SDR white to a third
++    // of its light: a 203-nit PQ patch came out of tonemap_cuda at luma 163
++    // of 255 where tonemapx, which seeded 1000 itself, gave 212.
+     if (!peak)
+-        peak = in->color_trc == AVCOL_TRC_SMPTE2084 ? 100.0f : 10.0f;
++        peak = 10.0f;
+ 
+     return peak;
+ }
+diff -ruN a/libavfilter/vf_tonemap_cuda.c b/libavfilter/vf_tonemap_cuda.c
+--- a/libavfilter/vf_tonemap_cuda.c	2026-12-11 20:13:32.839485069 +0100
++++ b/libavfilter/vf_tonemap_cuda.c	2026-12-11 20:13:32.867484896 +0100
+@@ -737,8 +737,11 @@
+     CONSTANT_C("luma_src", av_q2d(in_coeffs->cr), av_q2d(in_coeffs->cg), av_q2d(in_coeffs->cb));
+     CONSTANT_C("luma_dst", av_q2d(out_coeffs->cr), av_q2d(out_coeffs->cg), av_q2d(out_coeffs->cb));
+     CONSTANT_C("ycc2rgb_offset", ycc2rgb_offset[0], ycc2rgb_offset[1], ycc2rgb_offset[2]);
+-    CONSTANT_A(".u8 hlg_eotf_bt2446b = %i", 1,
+-               in_trc == AVCOL_TRC_ARIB_STD_B67 && out_trc != AVCOL_TRC_SMPTE2084);
++    /* Leyla: HLG is linearised as BT.2100 states for a 1000-nit display
++     * whatever the output, as 9004 does for tonemapx: BT.2446 Method B's
++     * 291-nit linearisation was then compressed as from a 1000-nit peak, and
++     * HLG reference white came out a quarter dark. */
++    CONSTANT_A(".u8 hlg_eotf_bt2446b = %i", 1, 0);
+ 
+     ret = CHECK_CU(cu->cuCtxPushCurrent(cuda_ctx));
+     if (ret < 0)
+diff -ruN a/libavfilter/vf_tonemapx.c b/libavfilter/vf_tonemapx.c
+--- a/libavfilter/vf_tonemapx.c	2026-12-11 20:13:32.831485122 +0100
++++ b/libavfilter/vf_tonemapx.c	2026-12-11 20:13:32.867484896 +0100
+@@ -1891,13 +1891,14 @@
+     if (isnan(s->param))
+         s->param = 1.0f;
+ 
++    // Leyla: only a peak the user states is set here. The filter used to
++    // seed 1000 nits as well, and filter_frame reads the source's MaxCLL or
++    // mastering peak only while src_peak is 0, so a film graded to 4000
++    // nits was mapped as a 1000-nit one and every highlight above 1000 nits
++    // clipped. filter_frame applies the same floor after reading it.
+     if (s->peak)
+         s->src_peak = s->peak / 10.0f * REF_WHITE_SCALE;
+ 
+-    // sanity check
+-    if (s->src_peak <= REF_WHITE_SCALE)
+-        s->src_peak = 10.0f * REF_WHITE_SCALE;
+-
+     return 0;
+ }
+ 

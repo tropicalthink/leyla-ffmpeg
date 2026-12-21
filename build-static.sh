@@ -57,13 +57,9 @@ ln -s "$cache" "$src/builder/.cache"
   exit 1
 }
 git -C "$src" apply "$here/leyla-static.patch"
-# `ffprobe -leyla_thumb`, as build.sh adds it (its thumb_patch).
-eval "$(sed -n '/^thumb_patch() {/,/^}/p; /^add_thumb() {/,/^}/p; /^add_grid_lead() {/,/^}/p; /^add_restart_decode() {/,/^}/p' "$here/build.sh")"
-add_thumb "$src"
-# `-hls_grid_lead`, `-seek_at_pts` and `-skip_nonref_before`, as build.sh
-# adds them (README.md).
-add_grid_lead "$src"
-add_restart_decode "$src"
+# Leyla's quilt patches (LEYLA_QUILT), as build.sh adds them (README.md).
+eval "$(grep '^LEYLA_QUILT=' "$here/build.sh"; sed -n '/^thumb_patch() {/,/^}/p; /^add_leyla_patches() {/,/^}/p' "$here/build.sh")"
+add_leyla_patches "$src"
 # vpp_amf's HDR to SDR on the GPU (leyla-vpp-amf-hdr.patch, README.md): AMF
 # is a Leyla backend on Windows only, so only the Windows builds (the
 # server's and the helper's) carry it, and the Linux archives stay the ones

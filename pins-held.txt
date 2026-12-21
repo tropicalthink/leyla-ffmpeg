@@ -1,0 +1,41 @@
+# News pins.py check has seen and Leyla has decided on: '<start of the news
+# line><TAB><why>'. A held line keeps the scheduled check green; anything not
+# held here turns it red. Remove a line when its reason no longer holds.
+ffmpeg release line n9	Leyla follows jellyfin-ffmpeg's line (its patches are the base of every build: tonemapx, the hardware filters, the static builder) and jellyfin-ffmpeg is on 8.1; n8.1's point releases come in as quilt patch 8999. Moves when jellyfin-ffmpeg moves.
+nv-codec-headers (deb): n12.0.16.1 -> n13	n13 needs NVIDIA driver 570 or newer for NVENC; n12 runs on 550, which jellyfin pins it for and many hosts still run.
+ffnvcodec (static-linux64): n12.0.16.1 -> n13	As nv-codec-headers: n13 needs driver 570.
+intel-vaapi-driver (deb): commit HEAD	The legacy i965 driver (pre-Broadwell Intel), built from its branch head as jellyfin does; it has no release since 2.4.1 (2020).
+rkmpp (deb): commit jellyfin-mpp	Rockchip MPP and RGA from jellyfin's maintained branches; upstream tags are from 2022.
+rkrga (deb): commit jellyfin-rga	As rkmpp.
+mesa (deb): commit 26.0-backpor	jellyfin's mesa branch with its backports for the VA-API drivers (radeonsi), as jellyfin builds it.
+libiconv (deb): commit v1_19	1.19 itself (GNU tags it v1_19); 1.19.1 is not a GNU release.
+lame (static-linux64)	LAME has no release since 3.100 (2017); the builder pins its SVN trunk revision.
+VULNERABLE zlib	CVE-2026-85091 is in gzwrite (the gz* file API); ffmpeg never calls it (no gzopen or gzwrite in its source or binary: check.sh), it inflates and deflates in memory. No zlib release carries the fix yet; move with the next one.
+VULNERABLE libxml2	ffmpeg is built without libxml2 (--disable-libxml2: no DASH or IMF demuxer, check.sh); the library is still built for fontconfig, which reads only the build's own fonts.conf. Move when 2.15.5 or 2.16 is out.
+VULNERABLE libx11	The X11 libraries are built only for libva-x11's import library; ffmpeg is configured --disable-xlib --disable-libxcb and the binary holds no X11 code (check.sh).
+VULNERABLE libxi	As libx11.
+VULNERABLE libxrender	As libx11.
+xcbproto (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+xproto (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+xtrans (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxau (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxcb (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libx11 (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxfixes (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxinerama (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxi (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxrender (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxscrnsaver (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxxf86vm (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libglvnd (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxcursor (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxrandr (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+libxv (static-linux64): commit	X11, as libx11 above: built from the static builder's pinned commits for libva-x11's import library, not linked into ffmpeg.
+chromaprint (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+libbluray (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+opus (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+zimg (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+libudfread (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+vorbis (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+gmp (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.
+zlib (static-linux64): commit	The static builder pins a development commit here, as BtbN's builder did when jellyfin forked it; BtbN has since moved its pin together with changes to its own build framework, so this moves with jellyfin's builder or with a build that proves it. pins.py cve finds nothing at this commit.

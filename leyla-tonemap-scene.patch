@@ -1,0 +1,755 @@
+Leyla: tone mapping by scene, with reference white held.
+
+- tonemapx and tonemap_cuda (bt2390): reference white is held where a
+  1000-nit grade puts it whatever the peak (anchor, default 203 nits; 0
+  is BT.2390 relative to the peak, as before). Below it the curve is
+  BT.2390's for 1000 nits; above it a shoulder in PQ, continuous in value
+  and slope and concave, reaches SDR white exactly at the peak, and a peak
+  the reference slope reaches without compression is not compressed.
+  Stating a film's 4000-nit peak used to darken everything with it: a
+  203-nit patch went from luma 212 to 183 of 255 (full range). Anchored it
+  stays at 212 for every peak, and 1000, 2000 and 4000 nits come out at
+  245, 250 and 253 (4000-nit peak); a 300-nit scene is not compressed.
+- peak is a runtime parameter (sendcmd), so a measured film's peak can
+  follow it scene by scene; a pass that starts inside an interval takes
+  that interval's peak on its first frame.
+- dynamic (default on): a frame's own Dolby Vision level 1 (the shot's
+  peak; tonemapx read only the static level 0 before) or HDR10+ maxscl
+  sets the peak over a stated or static one.
+- tonemap_cuda's tradeoff path rebuilds its 3D LUT when the peak changes.
+- hdrmeasure: per-frame light of a PQ picture as the tone mappers see it
+  (each pixel's largest R', G', B' in PQ, from Y'CbCr): the peak at a
+  percentile (99.99 by default), the maximum, the mean and a cut score,
+  as frame metadata for metadata=print.
+
+diff -ruN a/libavfilter/Makefile b/libavfilter/Makefile
+--- a/libavfilter/Makefile	2026-12-12 00:09:45.609340688 +0100
++++ b/libavfilter/Makefile	2026-12-12 00:09:45.977338023 +0100
+@@ -560,6 +560,7 @@
+ OBJS-$(CONFIG_TMIX_FILTER)                   += vf_mix.o framesync.o
+ OBJS-$(CONFIG_TONEMAP_FILTER)                += vf_tonemap.o
+ OBJS-$(CONFIG_TONEMAPX_FILTER)               += vf_tonemapx.o
++OBJS-$(CONFIG_HDRMEASURE_FILTER)             += vf_hdrmeasure.o
+ OBJS-$(CONFIG_TONEMAP_CUDA_FILTER)           += vf_tonemap_cuda.o cuda/tonemap.ptx.o \
+                                                 cuda/host_util.o cuda/load_helper.o
+ OBJS-$(CONFIG_TONEMAP_D3D11_FILTER)           += vf_tonemap_d3d11.o d3d11/tonemap.o d3d11_filter.o
+diff -ruN a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+--- a/libavfilter/allfilters.c	2026-12-12 00:09:44.265350438 +0100
++++ b/libavfilter/allfilters.c	2026-12-12 00:09:44.977345275 +0100
+@@ -519,6 +519,7 @@
+ extern const FFFilter ff_vf_tmix;
+ extern const FFFilter ff_vf_tonemap;
+ extern const FFFilter ff_vf_tonemapx;
++extern const FFFilter ff_vf_hdrmeasure;
+ extern const FFFilter ff_vf_tonemap_cuda;
+ extern const FFFilter ff_vf_tonemap_d3d11;
+ extern const FFFilter ff_vf_tonemap_opencl;
+diff -ruN a/libavfilter/colorspace.c b/libavfilter/colorspace.c
+--- a/libavfilter/colorspace.c	2026-12-12 00:09:40.697376315 +0100
++++ b/libavfilter/colorspace.c	2026-12-12 00:09:41.405371176 +0100
+@@ -19,6 +19,7 @@
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/frame.h"
++#include "libavutil/hdr_dynamic_metadata.h"
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/pixdesc.h"
+ 
+@@ -191,6 +192,98 @@
+     return peak;
+ }
+ 
++double ff_determine_dynamic_peak(const AVFrame *in)
++{
++    const AVFrameSideData *sd = av_frame_get_side_data(in, AV_FRAME_DATA_DOVI_METADATA);
++
++    if (sd) {
++        const AVDOVIMetadata *data = (const AVDOVIMetadata *)sd->data;
++        return av_dovi_find_level(data, 1) ? ff_determine_dovi_signal_peak(data, 0) : 0;
++    }
++
++    sd = av_frame_get_side_data(in, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
++    if (sd) {
++        const AVDynamicHDRPlus *hdr = (const AVDynamicHDRPlus *)sd->data;
++        double maxscl;
++        if (!hdr->num_windows)
++            return 0;
++        // maxscl is linear light in units of 10000 nits (ST 2094-40).
++        maxscl = FFMAX3(av_q2d(hdr->params[0].maxscl[0]),
++                        av_q2d(hdr->params[0].maxscl[1]),
++                        av_q2d(hdr->params[0].maxscl[2]));
++        return maxscl * ST2084_MAX_LUMINANCE / REFERENCE_WHITE;
++    }
++
++    return 0;
++}
++
++float ff_bt2390(float s, float knee_offset, float peak)
++{
++    float peak_pq = ff_inverse_eotf_st2084(peak, REFERENCE_WHITE_ALT);
++    float scale = peak_pq > 0.0f ? (1.0f / peak_pq) : 1.0f;
++    float s_pq = ff_inverse_eotf_st2084(s, REFERENCE_WHITE_ALT) * scale;
++    float max_lum = ff_inverse_eotf_st2084(1.0f, REFERENCE_WHITE_ALT) * scale;
++    float ks = (1.0f + knee_offset) * max_lum - knee_offset;
++    float tb = (s_pq - ks) / (1.0f - ks);
++    float tb2 = tb * tb;
++    float tb3 = tb2 * tb;
++    float pb = (2.0f * tb3 - 3.0f * tb2 + 1.0f) * ks +
++               (tb3 - 2.0f * tb2 + tb) * (1.0f - ks) +
++               (-2.0f * tb3 + 3.0f * tb2) * max_lum;
++    float sig = s_pq < ks ? s_pq : pb;
++
++    return ff_eotf_st2084(sig * peak_pq, REFERENCE_WHITE_ALT);
++}
++
++static float reference_pq(float u, float knee_offset)
++{
++    float s = ff_eotf_st2084(u, REFERENCE_WHITE_ALT);
++    return ff_inverse_eotf_st2084(ff_bt2390(s, knee_offset, FF_TONE_REFERENCE_PEAK),
++                                  REFERENCE_WHITE_ALT);
++}
++
++void ff_tone_shoulder_init(FFToneShoulder *k, float knee_offset, float anchor_nits)
++{
++    const float h = 1e-3f;
++
++    k->knee_offset = knee_offset;
++    k->anchor = anchor_nits / REFERENCE_WHITE_ALT;
++    k->ua = ff_inverse_eotf_st2084(k->anchor, REFERENCE_WHITE_ALT);
++    k->ya = reference_pq(k->ua, knee_offset);
++    k->m0 = (reference_pq(k->ua + h, knee_offset) - reference_pq(k->ua - h, knee_offset)) / (2.0f * h);
++    k->yt = ff_inverse_eotf_st2084(1.0f, REFERENCE_WHITE_ALT);
++    k->peak = 0.0f;
++    ff_tone_shoulder_set_peak(k, FF_TONE_REFERENCE_PEAK);
++}
++
++void ff_tone_shoulder_set_peak(FFToneShoulder *k, float peak)
++{
++    k->peak = peak;
++    k->dx = ff_inverse_eotf_st2084(peak, REFERENCE_WHITE_ALT) - k->ua;
++    k->dy = k->yt - k->ya;
++    // alpha <= 1: the reference slope reaches SDR white at or beyond the
++    // peak, so the scene fits and is not compressed.
++    k->alpha = (k->dx > 0.0f && k->dy > 0.0f) ? k->m0 * k->dx / k->dy : 0.0f;
++}
++
++float ff_bt2390_anchored(float s, const FFToneShoulder *k)
++{
++    float u, y;
++
++    if (s <= k->anchor)
++        return ff_bt2390(s, k->knee_offset, FF_TONE_REFERENCE_PEAK);
++
++    u = ff_inverse_eotf_st2084(s, REFERENCE_WHITE_ALT) - k->ua;
++    if (k->alpha <= 1.0f) {
++        y = k->ya + k->m0 * u;
++    } else {
++        float t = u / k->dx;
++        y = k->ya + k->dy * k->alpha * t / (1.0f + (k->alpha - 1.0f) * t);
++    }
++
++    return ff_eotf_st2084(FFMIN(y, k->yt), REFERENCE_WHITE_ALT);
++}
++
+ void ff_update_hdr_metadata(AVFrame *in, double peak)
+ {
+     AVFrameSideData *sd = av_frame_get_side_data(in, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+diff -ruN a/libavfilter/colorspace.h b/libavfilter/colorspace.h
+--- a/libavfilter/colorspace.h	2026-12-12 00:09:41.409371148 +0100
++++ b/libavfilter/colorspace.h	2026-12-12 00:09:41.409371148 +0100
+@@ -100,6 +100,33 @@
+ void ff_update_hdr_metadata(AVFrame *in, double peak);
+ 
+ double ff_determine_dovi_signal_peak(const AVDOVIMetadata *data, int l0_only);
++
++/* Leyla: the peak a frame's own dynamic metadata states, in units of
++ * REFERENCE_WHITE (100 nits): Dolby Vision level 1 (the shot's brightest
++ * pixel), else HDR10+ (the scene's maxscl); 0 when it carries neither. */
++double ff_determine_dynamic_peak(const AVFrame *in);
++
++/* Leyla: BT.2390 with reference white held. Below the anchor the curve is
++ * BT.2390's for a 1000-nit grade whatever the peak, so faces and everyday
++ * light land where they always do; above it a shoulder in PQ, continuous
++ * in value and slope at the anchor and concave, reaches SDR white exactly
++ * at the peak. A peak the reference slope reaches without compression is
++ * not compressed. Linear values in units of REFERENCE_WHITE_ALT (203 nits),
++ * SDR white 1.0. */
++typedef struct FFToneShoulder {
++    float anchor;           // linear, units of REFERENCE_WHITE_ALT
++    float knee_offset;      // BT.2390's knee for the reference curve
++    float ua, ya, m0, yt;   // PQ: anchor in, anchor out, slope there, SDR white
++    float dx, dy, alpha;    // for the peak: PQ span in and out, shoulder strength
++    float peak;
++} FFToneShoulder;
++
++#define FF_TONE_REFERENCE_PEAK (1000.0f / REFERENCE_WHITE_ALT)
++
++float ff_bt2390(float s, float knee_offset, float peak);
++void ff_tone_shoulder_init(FFToneShoulder *k, float knee_offset, float anchor_nits);
++void ff_tone_shoulder_set_peak(FFToneShoulder *k, float peak);
++float ff_bt2390_anchored(float s, const FFToneShoulder *k);
+ void ff_map_dovi_metadata(struct FFDOVIMetadataRemap *out, const AVDOVIMetadata *data);
+ 
+ float ff_eotf_st2084_common(float x);
+diff -ruN a/libavfilter/cuda/tonemap.cu b/libavfilter/cuda/tonemap.cu
+--- a/libavfilter/cuda/tonemap.cu	2026-12-12 00:09:39.373385916 +0100
++++ b/libavfilter/cuda/tonemap.cu	2026-12-12 00:09:39.457385307 +0100
+@@ -28,6 +28,12 @@
+ extern __constant__ const int enable_dither;
+ extern __constant__ const float dither_size;
+ extern __constant__ const float dither_quantization;
++extern __constant__ const int tone_anchored;
++extern __constant__ const float anchor_pq;
++extern __constant__ const float anchor_y;
++extern __constant__ const float anchor_slope;
++extern __constant__ const float sdr_pq;
++extern __constant__ const float reference_peak;
+ 
+ #define clamp(a, b, c) min(max((a), (b)), (c))
+ #define mix(x, y, a) ((x) + ((y) - (x)) * (a))
+@@ -122,8 +128,34 @@
+     return sig * peak_pq;
+ }
+ 
++// Leyla: BT.2390 with reference white held (libavfilter's
++// ff_bt2390_anchored, as tonemapx): below the anchor, BT.2390 of a 1000-nit
++// grade whatever the peak; above it a shoulder in PQ, continuous in value and
++// slope there and concave, reaching SDR white exactly at the peak, or the
++// reference slope unchanged when that reaches SDR white no sooner. u and the
++// result are absolute PQ.
++static __inline__ __device__
++float bt2390_anchored_pq(float u, float peak, float dst_peak) {
++    if (u <= anchor_pq)
++        return bt2390_common(u, reference_peak, dst_peak);
++    float dx = inverse_eotf_st2084(peak) - anchor_pq;
++    float dy = sdr_pq - anchor_y;
++    float alpha = (dx > 0.0f && dy > 0.0f) ? anchor_slope * dx / dy : 0.0f;
++    float d = u - anchor_pq;
++    float y;
++    if (alpha <= 1.0f) {
++        y = anchor_y + anchor_slope * d;
++    } else {
++        float t = d / dx;
++        y = anchor_y + dy * alpha * t / (1.0f + (alpha - 1.0f) * t);
++    }
++    return min(y, sdr_pq);
++}
++
+ static __inline__ __device__
+ float bt2390(float s, float peak, float dst_peak) {
++    if (tone_anchored)
++        return eotf_st2084(bt2390_anchored_pq(inverse_eotf_st2084(s), peak, dst_peak));
+     float s_clipped = min(s, peak);
+     float s_pq = inverse_eotf_st2084(s_clipped);
+     return eotf_st2084(bt2390_common(s_pq, peak, dst_peak));
+@@ -160,7 +192,8 @@
+     default:
+         return inverse_eotf_st2084(map(eotf_st2084(s), peak, dst_peak));
+     case TONEMAP_BT2390:
+-        return bt2390_common(s, peak, dst_peak);
++        return tone_anchored ? bt2390_anchored_pq(s, peak, dst_peak)
++                             : bt2390_common(s, peak, dst_peak);
+     }
+ }
+ 
+diff -ruN a/libavfilter/vf_hdrmeasure.c b/libavfilter/vf_hdrmeasure.c
+--- a/libavfilter/vf_hdrmeasure.c	1970-01-01 01:00:00.000000000 +0100
++++ b/libavfilter/vf_hdrmeasure.c	2026-12-12 00:09:45.977338023 +0100
+@@ -0,0 +1,256 @@
++/*
++ * Leyla: per-frame light of a PQ picture, for tone mapping it by scene.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Measures what a tone mapper sees: for each pixel the largest of its R', G'
++ * and B' (PQ coded, as tonemapx and tonemap_cuda's max mode read it), straight
++ * from Y'CbCr, and attaches to the frame
++ *   lavfi.hdrmeasure.peak  nits at the given percentile (a few hot pixels do
++ *                          not count as the scene's light),
++ *   lavfi.hdrmeasure.max   nits of the brightest pixel,
++ *   lavfi.hdrmeasure.avg   nits of the mean PQ level,
++ *   lavfi.hdrmeasure.cut   0 to 1, how much the histogram moved from the
++ *                          previous frame (a cut is near 1, a still shot 0).
++ * Frames pass through untouched. Print them with metadata=print.
++ */
++
++#include <string.h>
++
++#include "libavutil/common.h"
++#include "libavutil/csp.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "colorspace.h"
++#include "filters.h"
++#include "video.h"
++
++#define BINS 1024
++#define CUT_BINS 64
++#define FRAC 4 // fixed-point bits of a bin
++
++typedef struct HDRMeasureContext {
++    const AVClass *class;
++    double percentile;
++    const AVPixFmtDescriptor *desc;
++    int nb_jobs;
++    uint32_t (*hist)[BINS];     // one per slice job
++    uint64_t *sums;
++    int32_t ylut[1 << 16];      // Y' code -> bin << FRAC
++    float ar, ab, gb, gr, cmul, coff;
++    enum AVColorSpace spc;
++    enum AVColorRange range;
++    uint64_t prev[CUT_BINS];
++    int have_prev;
++} HDRMeasureContext;
++
++static const enum AVPixelFormat pix_fmts[] = {
++    AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10,
++    AV_PIX_FMT_YUV420P12, AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12,
++    AV_PIX_FMT_P010, AV_PIX_FMT_P016,
++    AV_PIX_FMT_NONE
++};
++
++static int config_input(AVFilterLink *inlink)
++{
++    AVFilterContext *ctx = inlink->dst;
++    HDRMeasureContext *s = ctx->priv;
++
++    s->desc = av_pix_fmt_desc_get(inlink->format);
++    s->nb_jobs = FFMAX(1, FFMIN(ff_filter_get_nb_threads(ctx), 16));
++    av_freep(&s->hist);
++    av_freep(&s->sums);
++    s->hist = av_calloc(s->nb_jobs, sizeof(*s->hist));
++    s->sums = av_calloc(s->nb_jobs, sizeof(*s->sums));
++    if (!s->hist || !s->sums)
++        return AVERROR(ENOMEM);
++    s->spc = AVCOL_SPC_NB;
++    return 0;
++}
++
++static av_cold void uninit(AVFilterContext *ctx)
++{
++    HDRMeasureContext *s = ctx->priv;
++    av_freep(&s->hist);
++    av_freep(&s->sums);
++}
++
++/* The constants of a frame's matrix and range; rebuilt when they change. */
++static void setup(HDRMeasureContext *s, const AVFrame *in)
++{
++    enum AVColorSpace spc = in->colorspace == AVCOL_SPC_UNSPECIFIED ? AVCOL_SPC_BT2020_NCL : in->colorspace;
++    const AVLumaCoefficients *lc = av_csp_luma_coeffs_from_avcsp(spc);
++    const double kr = lc ? av_q2d(lc->cr) : 0.2627, kb = lc ? av_q2d(lc->cb) : 0.0593, kg = 1.0 - kr - kb;
++    const int depth = s->desc->comp[0].depth, mask = (1 << depth) - 1;
++    const float sc = 1 << (depth - 8);
++    const int full = in->color_range == AVCOL_RANGE_JPEG;
++    const float ymul = full ? 1.0f / mask : 1.0f / (219.0f * sc), yoff = full ? 0.0f : 16.0f * sc;
++
++    if (s->spc == spc && s->range == in->color_range)
++        return;
++    s->spc = spc;
++    s->range = in->color_range;
++    s->ar = 2.0 * (1.0 - kr);
++    s->ab = 2.0 * (1.0 - kb);
++    s->gb = 2.0 * kb * (1.0 - kb) / kg;
++    s->gr = 2.0 * kr * (1.0 - kr) / kg;
++    s->cmul = (full ? 1.0f / mask : 1.0f / (224.0f * sc)) * (BINS - 1) * (1 << FRAC);
++    s->coff = 128.0f * sc;
++    for (int v = 0; v <= mask; v++)
++        s->ylut[v] = lrintf((v - yoff) * ymul * (BINS - 1) * (1 << FRAC));
++}
++
++typedef struct ThreadData { const AVFrame *in; } ThreadData;
++
++/* One histogram entry per chroma sample: its pixels share the chroma, so
++ * their largest R', G' or B' is the largest Y' among them plus one offset.
++ * Counted for every pixel it covers, the block reads as bright as its
++ * brightest pixel: never lower than the picture, which never clips. */
++static int measure_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    HDRMeasureContext *s = ctx->priv;
++    const AVFrame *in = ((ThreadData *)arg)->in;
++    const AVPixFmtDescriptor *d = s->desc;
++    const AVComponentDescriptor *Y = &d->comp[0], *U = &d->comp[1], *V = &d->comp[2];
++    const int mask = (1 << Y->depth) - 1;
++    const int sw = d->log2_chroma_w, sh = d->log2_chroma_h;
++    const int cw = AV_CEIL_RSHIFT(in->width, sw), ch = AV_CEIL_RSHIFT(in->height, sh);
++    const int ys = Y->step / 2, us = U->step / 2, vs = V->step / 2;
++    const int c0 = ch * jobnr / nb_jobs, c1 = ch * (jobnr + 1) / nb_jobs;
++    const int top = (BINS - 1) << FRAC;
++    uint32_t *hist = s->hist[jobnr];
++    uint64_t sum = 0;
++
++    memset(hist, 0, sizeof(*s->hist));
++    for (int cy = c0; cy < c1; cy++) {
++        const uint16_t *up = (const uint16_t *)(in->data[U->plane] + cy * in->linesize[U->plane] + U->offset);
++        const uint16_t *vp = (const uint16_t *)(in->data[V->plane] + cy * in->linesize[V->plane] + V->offset);
++        const int y0 = cy << sh, y1 = FFMIN(y0 + (1 << sh), in->height);
++        const uint16_t *rows[4];
++        for (int y = y0; y < y1; y++)
++            rows[y - y0] = (const uint16_t *)(in->data[Y->plane] + y * in->linesize[Y->plane] + Y->offset);
++        for (int cx = 0; cx < cw; cx++) {
++            const float cb = ((up[cx * us] >> U->shift) & mask) - s->coff;
++            const float cr = ((vp[cx * vs] >> V->shift) & mask) - s->coff;
++            const int dd = lrintf(FFMAX3(s->ar * cr, s->ab * cb, -(s->gb * cb + s->gr * cr)) * s->cmul);
++            const int x0 = cx << sw, x1 = FFMIN(x0 + (1 << sw), in->width);
++            const int n = (x1 - x0) * (y1 - y0);
++            int ymax = 0, b;
++            for (int r = 0; r < y1 - y0; r++)
++                for (int x = x0; x < x1; x++)
++                    ymax = FFMAX(ymax, (rows[r][x * ys] >> Y->shift) & mask);
++            b = av_clip(s->ylut[ymax] + dd, 0, top) >> FRAC;
++            hist[b] += n;
++            sum += (uint64_t)b * n;
++        }
++    }
++    s->sums[jobnr] = sum;
++    return 0;
++}
++
++static float pq_nits(int bin)
++{
++    return ff_eotf_st2084_common((float)bin / (BINS - 1)) * ST2084_MAX_LUMINANCE;
++}
++
++static void set(AVFrame *in, const char *key, const char *fmt, double v)
++{
++    char buf[32];
++    snprintf(buf, sizeof(buf), fmt, v);
++    av_dict_set(&in->metadata, key, buf, 0);
++}
++
++static int filter_frame(AVFilterLink *inlink, AVFrame *in)
++{
++    AVFilterContext *ctx = inlink->dst;
++    HDRMeasureContext *s = ctx->priv;
++    const uint64_t npix = (uint64_t)in->width * in->height;
++    const int ch = AV_CEIL_RSHIFT(in->height, s->desc->log2_chroma_h);
++    const int jobs = FFMAX(1, FFMIN(s->nb_jobs, ch));
++    uint32_t *hist = s->hist[0];
++    uint64_t sum = 0, above = 0, allow, cur[CUT_BINS] = { 0 }, moved = 0;
++    ThreadData td = { .in = in };
++    int peak, top;
++
++    setup(s, in);
++    ff_filter_execute(ctx, measure_slice, &td, NULL, jobs);
++    for (int j = 1; j < jobs; j++)
++        for (int b = 0; b < BINS; b++)
++            hist[b] += s->hist[j][b];
++    for (int j = 0; j < jobs; j++)
++        sum += s->sums[j];
++
++    allow = (uint64_t)(npix * (1.0 - s->percentile / 100.0));
++    for (top = BINS - 1; top > 0 && !hist[top]; top--)
++        ;
++    for (peak = BINS - 1; peak > 0; peak--) {
++        if (above + hist[peak] > allow)
++            break;
++        above += hist[peak];
++    }
++    for (int b = 0; b < BINS; b++)
++        cur[b * CUT_BINS / BINS] += hist[b];
++    for (int b = 0; b < CUT_BINS; b++)
++        moved += cur[b] > s->prev[b] ? cur[b] - s->prev[b] : s->prev[b] - cur[b];
++
++    set(in, "lavfi.hdrmeasure.peak", "%.1f", pq_nits(peak));
++    set(in, "lavfi.hdrmeasure.max", "%.1f", pq_nits(top));
++    set(in, "lavfi.hdrmeasure.avg", "%.2f",
++        ff_eotf_st2084_common((float)sum / npix / (BINS - 1)) * ST2084_MAX_LUMINANCE);
++    set(in, "lavfi.hdrmeasure.cut", "%.3f", s->have_prev ? (double)moved / (2.0 * npix) : 1.0);
++    memcpy(s->prev, cur, sizeof(cur));
++    s->have_prev = 1;
++
++    return ff_filter_frame(ctx->outputs[0], in);
++}
++
++#define OFFSET(x) offsetof(HDRMeasureContext, x)
++#define FLAGS AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_FILTERING_PARAM
++
++static const AVOption hdrmeasure_options[] = {
++    { "percentile", "the share of pixels at or under the reported peak", OFFSET(percentile), AV_OPT_TYPE_DOUBLE, {.dbl = 99.99}, 90, 100, FLAGS },
++    { NULL }
++};
++
++AVFILTER_DEFINE_CLASS(hdrmeasure);
++
++static const AVFilterPad hdrmeasure_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = config_input,
++        .filter_frame = filter_frame,
++    },
++};
++
++const FFFilter ff_vf_hdrmeasure = {
++    .p.name        = "hdrmeasure",
++    .p.description = NULL_IF_CONFIG_SMALL("Measure the light of a PQ picture for tone mapping by scene."),
++    .p.priv_class  = &hdrmeasure_class,
++    .p.flags       = AVFILTER_FLAG_METADATA_ONLY | AVFILTER_FLAG_SLICE_THREADS,
++    .priv_size     = sizeof(HDRMeasureContext),
++    .uninit        = uninit,
++    FILTER_INPUTS(hdrmeasure_inputs),
++    FILTER_OUTPUTS(ff_video_default_filterpad),
++    FILTER_PIXFMTS_ARRAY(pix_fmts),
++};
+\ No newline at end of file
+diff -ruN a/libavfilter/vf_tonemap_cuda.c b/libavfilter/vf_tonemap_cuda.c
+--- a/libavfilter/vf_tonemap_cuda.c	2026-12-12 00:09:39.289386524 +0100
++++ b/libavfilter/vf_tonemap_cuda.c	2026-12-12 00:09:39.293386493 +0100
+@@ -42,6 +42,15 @@
+ #include "video.h"
+ #include "dither_matrix.h"
+ 
++#include <inttypes.h>
++
++/* Leyla: a float as PTX's exact hex literal (0f + its bits). */
++static uint32_t f32_bits(float f)
++{
++    union { float f; uint32_t u; } v = { .f = f };
++    return v.u;
++}
++
+ static const enum AVPixelFormat supported_formats[] = {
+     AV_PIX_FMT_YUV420P,
+     AV_PIX_FMT_NV12,
+@@ -130,6 +139,9 @@
+     double src_peak;
+     double dst_peak;
+     double scene_threshold;
++    double anchor;
++    int dynamic;
++    double lut_peak;
+ 
+     const AVPixFmtDescriptor *in_desc, *out_desc;
+ } TonemapCUDAContext;
+@@ -742,6 +754,18 @@
+      * 291-nit linearisation was then compressed as from a 1000-nit peak, and
+      * HLG reference white came out a quarter dark. */
+     CONSTANT_A(".u8 hlg_eotf_bt2446b = %i", 1, 0);
++    /* Leyla: BT.2390 with reference white held (ff_bt2390_anchored), as
++     * tonemapx: the anchor's place, value and slope in PQ, exact bits. */
++    {
++        FFToneShoulder k;
++        ff_tone_shoulder_init(&k, s->final_param, s->anchor > 0 ? s->anchor : REFERENCE_WHITE_ALT);
++        CONSTANT(".u32 tone_anchored       = %i", s->tonemap == TONEMAP_BT2390 && s->anchor > 0);
++        CONSTANT(".f32 anchor_pq           = 0f%08" PRIX32, f32_bits(k.ua));
++        CONSTANT(".f32 anchor_y            = 0f%08" PRIX32, f32_bits(k.ya));
++        CONSTANT(".f32 anchor_slope        = 0f%08" PRIX32, f32_bits(k.m0));
++        CONSTANT(".f32 sdr_pq              = 0f%08" PRIX32, f32_bits(k.yt));
++        CONSTANT(".f32 reference_peak      = 0f%08" PRIX32, f32_bits(FF_TONE_REFERENCE_PEAK));
++    }
+ 
+     ret = CHECK_CU(cu->cuCtxPushCurrent(cuda_ctx));
+     if (ret < 0)
+@@ -856,6 +880,7 @@
+                                               1, 1, 1, 0, s->hwctx->stream, args, NULL));
+             if (ret < 0)
+                 goto fail2;
++            s->lut_peak = s->src_peak;
+         }
+     } else {
+         int mode = s->tonemap_mode;
+@@ -1023,6 +1048,7 @@
+ 
+     AVFrame *out = NULL;
+     AVFrameSideData *dovi_sd = NULL;
++    double dynamic_peak;
+     CUcontext dummy;
+     int ret = 0;
+ 
+@@ -1047,7 +1073,13 @@
+         }
+     }
+ 
+-    if (!s->peak) {
++    /* Leyla: a frame's own dynamic metadata (Dolby Vision L1, HDR10+) states
++     * the peak of its shot or scene, over a stated or static one. */
++    if (s->dynamic && (dynamic_peak = ff_determine_dynamic_peak(in)) > 0) {
++        s->src_peak = FFMAX(dynamic_peak * REF_WHITE_SCALE, 1.0);
++        av_log(ctx, AV_LOG_DEBUG, "Dynamic signal peak: %f at pts %"PRId64"\n",
++               s->src_peak, in->pts);
++    } else if (!s->peak) {
+         if (dovi_sd) {
+             const AVDOVIMetadata *metadata = (AVDOVIMetadata *) dovi_sd->data;
+             const int l0_only = s->tradeoff == 1 || !s->src_peak;
+@@ -1114,6 +1146,24 @@
+     if (ret < 0)
+         goto fail;
+ 
++    /* Leyla: the tradeoff path's 3D LUT holds one peak; a new one (a scene's,
++     * sent while running or from dynamic metadata) rebuilds it. */
++    if (s->lut_buffer && s->lut_peak != s->src_peak) {
++        const size_t lut_size = LUT_SIZE;
++        float peak = (float)s->src_peak;
++        float dst_peak = (float)s->dst_peak;
++        int skip_tonemap = s->out_trc == AVCOL_TRC_SMPTE2084;
++        int dovi_reshape = !!s->dovi;
++        void *args[] = { &s->lut_buffer, &peak, &dst_peak, &s->tonemap_mode, &skip_tonemap, &dovi_reshape };
++
++        ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func_build_lut,
++                                          lut_size * lut_size * lut_size, 1, 1,
++                                          1, 1, 1, 0, s->hwctx->stream, args, NULL));
++        if (ret < 0)
++            goto fail;
++        s->lut_peak = s->src_peak;
++    }
++
+     if (s->dovi) {
+         update_dovi_buf(ctx);
+ 
+@@ -1237,7 +1287,9 @@
+     {     "auto",      0, 0, AV_OPT_TYPE_CONST, {.i64 = -1},                        0, 0, FLAGS, .unit = "tradeoff" },
+     {     "disabled",  0, 0, AV_OPT_TYPE_CONST, {.i64 = 0},                         0, 0, FLAGS, .unit = "tradeoff" },
+     {     "enabled",   0, 0, AV_OPT_TYPE_CONST, {.i64 = 1},                         0, 0, FLAGS, .unit = "tradeoff" },
+-    { "peak",          "Signal peak override", OFFSET(peak), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS },
++    { "peak",          "Signal peak override (tens of nits), settable while running", OFFSET(peak), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
++    { "anchor",        "bt2390: nits held where a 1000-nit grade puts them; only light above rolls off to the peak (0: off)", OFFSET(anchor), AV_OPT_TYPE_DOUBLE, {.dbl = 203}, 0, 500, FLAGS },
++    { "dynamic",       "take the peak from each frame's Dolby Vision L1 or HDR10+ metadata", OFFSET(dynamic), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
+     { "param",         "Tonemap parameter",   OFFSET(param), AV_OPT_TYPE_DOUBLE, {.dbl = NAN}, DBL_MIN, DBL_MAX, FLAGS },
+     { "desat",         "Desaturation parameter",   OFFSET(desat_param), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS },
+     { "threshold",     "Scene detection threshold",   OFFSET(scene_threshold), AV_OPT_TYPE_DOUBLE, {.dbl = 0.2}, 0, DBL_MAX, FLAGS },
+@@ -1251,6 +1303,21 @@
+     .version    = LIBAVUTIL_VERSION_INT,
+ };
+ 
++static int process_command(AVFilterContext *ctx, const char *cmd, const char *args,
++                           char *res, int res_len, int flags)
++{
++    TonemapCUDAContext *s = ctx->priv;
++    int ret = ff_filter_process_command(ctx, cmd, args, res, res_len, flags);
++
++    if (ret < 0)
++        return ret;
++    // Leyla: a peak sent while running (sendcmd, per scene) applies from the
++    // next frame.
++    if (s->peak)
++        s->src_peak = FFMAX(s->peak / 10.0f * REF_WHITE_SCALE, 1.0);
++    return 0;
++}
++
+ static const AVFilterPad tonemap_cuda_inputs[] = {
+     {
+         .name         = "default",
+@@ -1284,4 +1351,5 @@
+     FILTER_QUERY_FUNC(query_formats),
+ 
+     .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++    .process_command = process_command,
+ };
+diff -ruN a/libavfilter/vf_tonemapx.c b/libavfilter/vf_tonemapx.c
+--- a/libavfilter/vf_tonemapx.c	2026-12-12 00:09:39.081388031 +0100
++++ b/libavfilter/vf_tonemapx.c	2026-12-12 00:09:39.085388003 +0100
+@@ -92,6 +92,9 @@
+     double peak;
+     double src_peak;
+     int apply_dovi;
++    double anchor;
++    int dynamic;
++    FFToneShoulder shoulder;
+ 
+     const AVLumaCoefficients *coeffs, *ocoeffs;
+ 
+@@ -586,11 +589,20 @@
+     if (!s->tonemap_lut && !(s->tonemap_lut = av_calloc(32768, sizeof(float))))
+         return AVERROR(ENOMEM);
+ 
++    // Leyla: BT.2390 holds reference white (anchor, nits) where a 1000-nit
++    // grade puts it and rolls off only the light above it to this peak.
++    int anchored = s->tonemap == TONEMAP_BT2390 && s->anchor > 0;
++    if (anchored) {
++        ff_tone_shoulder_init(&s->shoulder, s->param, s->anchor);
++        ff_tone_shoulder_set_peak(&s->shoulder, peak);
++    }
++
+     for (unsigned i = 0; i < 32768; i++) {
+         float v = (float)i / JPEG_SCALE;
+         float sig = hlg_eotf_bt2446b ? ff_eotf_arib_b67(v, REFERENCE_WHITE_ALT, 1)
+                                      : linearize(v, trc_src);
+-        float mapped = mapsig(s->tonemap, sig, peak, s->param);
++        float mapped = anchored ? ff_bt2390_anchored(sig, &s->shoulder)
++                                : mapsig(s->tonemap, sig, peak, s->param);
+         s->tonemap_lut[i] = (sig > 0.0f && mapped > 0.0f) ? mapped / sig : 0.0f;
+     }
+ 
+@@ -1478,6 +1490,7 @@
+     int ret;
+     const AVLumaCoefficients *coeffs;
+     ThreadData td;
++    double dynamic_peak;
+ 
+     desc = av_pix_fmt_desc_get(link->format);
+     odesc = av_pix_fmt_desc_get(outlink->format);
+@@ -1522,8 +1535,14 @@
+         dovi_sd = av_frame_get_side_data(in, AV_FRAME_DATA_DOVI_METADATA);
+     }
+ 
++    /* Leyla: a frame's own dynamic metadata (Dolby Vision L1, HDR10+) states
++     * the peak of its shot or scene, over a stated or static one. */
++    if (s->dynamic && (dynamic_peak = ff_determine_dynamic_peak(in)) > 0) {
++        s->src_peak = FFMAX(dynamic_peak * REF_WHITE_SCALE, 1.0);
++        av_log(s, AV_LOG_DEBUG, "Dynamic signal peak: %f at pts %"PRId64"\n",
++               s->src_peak, in->pts);
++    } else if (!s->peak) {
+     /* read peak from side data if not passed in */
+-    if (!s->peak) {
+         if (dovi_sd) {
+             const AVDOVIMetadata *metadata = (AVDOVIMetadata *) dovi_sd->data;
+             s->src_peak = ff_determine_dovi_signal_peak(metadata, 1);
+@@ -1951,13 +1970,30 @@
+     { "format",       "output format",       OFFSET(format_str), AV_OPT_TYPE_STRING, { .str = "same" }, .flags = FLAGS },
+     { "param",        "tonemap parameter", OFFSET(param), AV_OPT_TYPE_DOUBLE, {.dbl = NAN}, DBL_MIN, DBL_MAX, FLAGS },
+     { "desat",        "desaturation strength", OFFSET(desat), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS },
+-    { "peak",         "signal peak override", OFFSET(peak), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS },
++    { "peak",         "signal peak override (tens of nits), settable while running", OFFSET(peak), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, DBL_MAX, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
++    { "anchor",       "bt2390: nits held where a 1000-nit grade puts them; only light above rolls off to the peak (0: off)", OFFSET(anchor), AV_OPT_TYPE_DOUBLE, {.dbl = 203}, 0, 500, FLAGS },
++    { "dynamic",      "take the peak from each frame's Dolby Vision L1 or HDR10+ metadata", OFFSET(dynamic), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
+     { "apply_dovi",  "Apply Dolby Vision metadata if possible", OFFSET(apply_dovi), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { NULL }
+ };
+ 
+ AVFILTER_DEFINE_CLASS(tonemapx);
+ 
++static int process_command(AVFilterContext *ctx, const char *cmd, const char *args,
++                           char *res, int res_len, int flags)
++{
++    TonemapxContext *s = ctx->priv;
++    int ret = ff_filter_process_command(ctx, cmd, args, res, res_len, flags);
++
++    if (ret < 0)
++        return ret;
++    // Leyla: a peak sent while running (sendcmd, per scene) applies from the
++    // next frame; the tone curve is rebuilt when it differs.
++    if (s->peak)
++        s->src_peak = FFMAX(s->peak / 10.0f * REF_WHITE_SCALE, 1.0);
++    return 0;
++}
++
+ static const AVFilterPad tonemapx_inputs[] = {
+     {
+         .name         = "default",
+@@ -1985,4 +2021,5 @@
+     FILTER_OUTPUTS(tonemapx_outputs),
+     FILTER_QUERY_FUNC(query_formats),
+     .p.flags         = AVFILTER_FLAG_SLICE_THREADS,
++    .process_command = process_command,
+ };

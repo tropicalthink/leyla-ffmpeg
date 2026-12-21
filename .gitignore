@@ -1,3 +1,4 @@
 out/
 *.deb
 *.tar.*
+__pycache__/

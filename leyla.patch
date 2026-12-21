@@ -1,5 +1,5 @@
 diff --git a/debian/control b/debian/control
-index 2a036c8..6f8a47b 100644
+index 2a036c8..92c9bb9 100644
 --- a/debian/control
 +++ b/debian/control
 @@ -13,8 +13,6 @@ Build-Depends:
@@ -11,7 +11,7 @@ index 2a036c8..6f8a47b 100644
  # --enable-libbluray
   libbluray-dev,
  # --enable-gmp
-@@ -25,10 +23,6 @@ Build-Depends:
+@@ -25,22 +23,14 @@ Build-Depends:
   libopus-dev,
  # --enable-libvorbis
   libvorbis-dev,
@@ -22,8 +22,11 @@ index 2a036c8..6f8a47b 100644
  # --enable-libvpx
   libvpx-dev,
  # --enable-libx264
-@@ -39,8 +33,6 @@ Build-Depends:
-  libzvbi-dev,
+  libx264-dev,
+ # --enable-libx265
+  libx265-dev,
+-# --enable-libzvbi
+- libzvbi-dev,
  # --enable-cuda-llvm
   clang:amd64,
 -# --enable-opencl
@@ -31,7 +34,7 @@ index 2a036c8..6f8a47b 100644
  # used to detect libraries
   pkg-config | pkgconf,
  # HTML documentation
-@@ -56,9 +48,6 @@ Conflicts: jellyfin-ffmpeg, jellyfin-ffmpeg5, jellyfin-ffmpeg6, jellyfin-ffmpeg7
+@@ -56,9 +46,6 @@ Conflicts: jellyfin-ffmpeg, jellyfin-ffmpeg5, jellyfin-ffmpeg6, jellyfin-ffmpeg7
  Depends:
   ${shlibs:Depends},
   ${misc:Depends}
@@ -42,7 +45,7 @@ index 2a036c8..6f8a47b 100644
   FFmpeg is the leading multimedia framework, able to decode, encode, transcode,
   mux, demux, stream, filter and play pretty much anything that humans and
 diff --git a/debian/rules b/debian/rules
-index 6a4ffca..13f49dc 100755
+index 6a4ffca..6568f68 100755
 --- a/debian/rules
 +++ b/debian/rules
 @@ -8,7 +8,7 @@ PACKAGE_VERSION := "$(ORIG_VERSION)-$(VERSION_SUFFIX)"
@@ -54,7 +57,7 @@ index 6a4ffca..13f49dc 100755
  	--disable-unstable \
  	--disable-doc \
  	--disable-ffplay \
-@@ -20,13 +20,15 @@ CONFIG := --prefix=${TARGET_DIR} \
+@@ -20,15 +20,17 @@ CONFIG := --prefix=${TARGET_DIR} \
  	--disable-xlib \
  	--disable-sdl2 \
  	--enable-lto=auto \
@@ -70,8 +73,11 @@ index 6a4ffca..13f49dc 100755
  	--enable-chromaprint \
 -	--enable-opencl \
  	--enable-libdrm \
- 	--enable-libxml2 \
+-	--enable-libxml2 \
++	--disable-libxml2 \
  	--enable-libass \
+ 	--enable-libfreetype \
+ 	--enable-libfribidi \
 @@ -37,22 +39,15 @@ CONFIG := --prefix=${TARGET_DIR} \
  	--enable-libbluray \
  	--enable-libmp3lame \
@@ -97,25 +103,75 @@ index 6a4ffca..13f49dc 100755
  	--enable-ffnvcodec \
  	--enable-cuda \
 diff --git a/docker-build.sh b/docker-build.sh
-index 3e1682f..82639f9 100755
+index f358137..53805ac 100755
 --- a/docker-build.sh
 +++ b/docker-build.sh
-@@ -193,58 +193,11 @@ prepare_extra_common() {
+@@ -61,7 +61,7 @@ prepare_extra_common() {
+ 
+     # LIBXML2
+     pushd ${SOURCE_DIR}
+-    libxml2_ver="v2.15.3"
++    libxml2_ver="v2.15.4"
+     git clone -b ${libxml2_ver} --depth=1 https://github.com/GNOME/libxml2.git
+     pushd libxml2
+     ./autogen.sh \
+@@ -77,7 +77,7 @@ prepare_extra_common() {
+ 
+     # FRIBIDI
+     pushd ${SOURCE_DIR}
+-    git clone -b v1.0.16 --depth=1 https://github.com/fribidi/fribidi.git
++    git clone -b v1.0.18 --depth=1 https://github.com/fribidi/fribidi.git
+     meson setup fribidi fribidi_build \
+         ${MESON_CROSS_OPT} \
+         --prefix=${TARGET_DIR} \
+@@ -93,7 +93,7 @@ prepare_extra_common() {
+ 
+     # FREETYPE
+     pushd ${SOURCE_DIR}
+-    git clone -b VER-2-14-3 --depth=1 https://github.com/freetype/freetype.git
++    git clone -b VER-2-15-0 --depth=1 https://github.com/freetype/freetype.git
+     pushd freetype
+     ./autogen.sh
+     ./configure \
+@@ -129,7 +129,7 @@ prepare_extra_common() {
+ 
+     # HARFBUZZ
+     pushd ${SOURCE_DIR}
+-    git clone -b 14.2.1 --depth=1 https://github.com/harfbuzz/harfbuzz.git
++    git clone -b 15.2.0 --depth=1 https://github.com/harfbuzz/harfbuzz.git
+     meson setup harfbuzz harfbuzz_build \
+         ${MESON_CROSS_OPT} \
+         --prefix=${TARGET_DIR} \
+@@ -147,7 +147,7 @@ prepare_extra_common() {
+ 
+     # UNIBREAK
+     pushd ${SOURCE_DIR}
+-    git clone -b libunibreak_7_0 --depth=1 https://github.com/adah1972/libunibreak.git
++    git clone -b libunibreak_8_0_1 --depth=1 https://github.com/adah1972/libunibreak.git
+     pushd libunibreak
+     ./bootstrap
+     ./configure \
+@@ -193,58 +193,34 @@ prepare_extra_common() {
      popd
      popd
  
 -    # THEORA
--    pushd ${SOURCE_DIR}
++    # ZVBI (Leyla: trixie's 0.2.44 has CVE-2026-110654, an out-of-bounds
++    # write in the teletext decoder; 0.2.46 fixes it)
+     pushd ${SOURCE_DIR}
 -    git clone -b v1.2.0 --depth=1 https://github.com/xiph/theora.git
 -    pushd theora
 -    # autotools: relax autoconf requirement to 2.69
 -    wget -q -O - https://github.com/xiph/theora/commit/3ae2669.patch | git apply
--    ./autogen.sh
--    ./configure \
--        ${CROSS_OPT} \
--        --prefix=${TARGET_DIR} \
++    git clone -b v0.2.46 --depth=1 https://github.com/zapping-vbi/zvbi.git
++    pushd zvbi
+     ./autogen.sh
+     ./configure \
+         ${CROSS_OPT} \
+         --prefix=${TARGET_DIR} \
 -        --disable-{static,examples,extra-programs,oggtest,vorbistest,spec,doc} \
--        --enable-shared \
++        --disable-static \
+         --enable-shared \
 -        --with-pic
 -    make -j$(nproc) && make install && make install DESTDIR=${SOURCE_DIR}/theora
 -    echo "theora${TARGET_DIR}/lib/libtheora{enc,dec}.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
@@ -148,19 +204,29 @@ index 3e1682f..82639f9 100755
 -    make -j$(nproc) && make install && make install DESTDIR=${SOURCE_DIR}/fftw3
 -    echo "fftw3${TARGET_DIR}/lib/libfftw3f.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
 -    popd
--    popd
--    popd
--
++        --with-pic \
++        --without-doxygen \
++        --without-x \
++        --disable-dvb \
++        --disable-bktr \
++        --disable-nls \
++        --disable-proxy
++    make -C src -j$(nproc) && make -C src install && make SUBDIRS=. install && make -C src install DESTDIR=${SOURCE_DIR}/zvbi
++    echo "zvbi${TARGET_DIR}/lib/libzvbi.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
+     popd
+     popd
+ 
      # CHROMAPRINT
      pushd ${SOURCE_DIR}
-     git clone -b v1.6.0 --depth=1 https://github.com/acoustid/chromaprint.git
+-    git clone -b v1.6.0 --depth=1 https://github.com/acoustid/chromaprint.git
++    git clone -b v1.6.2 --depth=1 https://github.com/acoustid/chromaprint.git
      pushd chromaprint
 -    echo "Libs.private: -lfftw3f -lstdc++" >> libchromaprint.pc.cmake
 +    echo "Libs.private: -lstdc++" >> libchromaprint.pc.cmake
      echo "Cflags.private: -DCHROMAPRINT_NODLL" >> libchromaprint.pc.cmake
      mkdir build
      pushd build
-@@ -254,7 +207,8 @@ prepare_extra_common() {
+@@ -254,7 +230,8 @@ prepare_extra_common() {
          -DCMAKE_BUILD_TYPE=Release \
          -DBUILD_SHARED_LIBS=ON \
          -DBUILD_{TOOLS,TESTS}=OFF \
@@ -170,12 +236,21 @@ index 3e1682f..82639f9 100755
          ..
      make -j$(nproc) && make install && make install DESTDIR=${SOURCE_DIR}/chromaprint
      echo "chromaprint${TARGET_DIR}/lib/libchromaprint.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
-@@ -290,6 +244,30 @@ prepare_extra_common() {
+@@ -275,7 +252,7 @@ prepare_extra_common() {
+ 
+     # DAV1D
+     pushd ${SOURCE_DIR}
+-    git clone -b 1.5.4 --depth=1 https://code.videolan.org/videolan/dav1d.git
++    git clone -b 1.5.5 --depth=1 https://code.videolan.org/videolan/dav1d.git
+     meson setup dav1d dav1d_build \
+         ${MESON_CROSS_OPT} \
+         --prefix=${TARGET_DIR} \
+@@ -290,6 +267,30 @@ prepare_extra_common() {
      echo "dav1d/libdav1d.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
      popd
  
 +    # LIBVMAF
-+    # Leyla: the encode harness judges encodes by VMAF, and the
++    # Leyla: Leyla's encode harness judges encodes by VMAF, and the
 +    # harness and the shipped binary are one build. The v0.6.1, NEG and 4K
 +    # models are compiled into the library (xxd embeds them), so
 +    # `libvmaf=model=version=vmaf_v0.6.1neg` needs no file; the JSON files
@@ -200,8 +275,8 @@ index 3e1682f..82639f9 100755
 +
      # SVT-AV1
      pushd ${SOURCE_DIR}
-     git clone -b v4.2.0 --depth=1 https://gitlab.com/AOMediaCodec/SVT-AV1.git
-@@ -308,25 +286,6 @@ prepare_extra_common() {
+     git clone -b v4.3.0 --depth=1 https://gitlab.com/AOMediaCodec/SVT-AV1.git
+@@ -308,25 +309,6 @@ prepare_extra_common() {
      popd
      popd
  
@@ -227,7 +302,16 @@ index 3e1682f..82639f9 100755
      # FFNVCODEC
      pushd ${SOURCE_DIR}
      git clone -b n12.0.16.1 --depth=1 https://github.com/FFmpeg/nv-codec-headers.git
-@@ -399,91 +358,11 @@ prepare_extra_common() {
+@@ -342,7 +324,7 @@ prepare_extra_common() {
+     pushd ${SOURCE_DIR}
+     mkdir libdrm
+     pushd libdrm
+-    libdrm_ver="libdrm-2.4.131"
++    libdrm_ver="libdrm-2.4.134"
+     libdrm_link="https://gitlab.freedesktop.org/mesa/libdrm/-/archive/${libdrm_ver}/libdrm-${libdrm_ver}.tar.gz"
+     wget ${libdrm_link} -O libdrm.tar.gz
+     tar xaf libdrm.tar.gz
+@@ -399,91 +381,11 @@ prepare_extra_common() {
      popd
      popd
  
@@ -321,7 +405,7 @@ index 3e1682f..82639f9 100755
          pushd ${SOURCE_DIR}
          mkdir mesa
          pushd mesa
-@@ -501,9 +380,8 @@ prepare_extra_common() {
+@@ -501,9 +403,8 @@ prepare_extra_common() {
              -Db_lto=false \
              -Dplatforms=[] \
              -Dgallium-drivers=radeonsi \
@@ -332,7 +416,7 @@ index 3e1682f..82639f9 100755
              -Degl=disabled \
              -Dgallium-{extra-hud,rusticl}=false \
              -Dgallium-mediafoundation=disabled \
-@@ -526,42 +404,15 @@ prepare_extra_common() {
+@@ -526,42 +427,15 @@ prepare_extra_common() {
              -Dintel-elk=false
          meson configure mesa_build
          ninja -j$(nproc) -C mesa_build install
@@ -375,7 +459,16 @@ index 3e1682f..82639f9 100755
  }
  
  # Prepare extra headers, libs and drivers for x86_64-linux-gnu
-@@ -814,3 +665,11 @@ popd
+@@ -571,7 +445,7 @@ prepare_extra_amd64() {
+     pushd ${SOURCE_DIR}
+     mkdir amf-headers
+     pushd amf-headers
+-    amf_ver="1.5.2"
++    amf_ver="1.5.3"
+     amf_link="https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v${amf_ver}/AMF-headers-v${amf_ver}.tar.gz"
+     wget ${amf_link} -O amf.tar.gz
+     tar xaf amf.tar.gz
+@@ -816,3 +690,11 @@ popd
  mkdir -p ${ARTIFACT_DIR}/deb
  mv /jellyfin-ffmpeg{,8}_* ${ARTIFACT_DIR}/deb/
  chown -Rc $(stat -c %u:%g ${ARTIFACT_DIR}) ${ARTIFACT_DIR}

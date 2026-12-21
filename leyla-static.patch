@@ -279,6 +279,57 @@ index b582727..7cdd80b 100755
      # Dependency of GPL-Only librubberband
      [[ $VARIANT == lgpl* ]] && return -1
      # Prefer macOS native vDSP
+diff --git a/builder/scripts.d/25-freetype.sh b/builder/scripts.d/25-freetype.sh
+index 6815f53..8062476 100755
+--- a/builder/scripts.d/25-freetype.sh
++++ b/builder/scripts.d/25-freetype.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/freetype/freetype.git"
+-SCRIPT_COMMIT="1803559c4ee407d0bcbf2a67dbe96690cee869d2"
++SCRIPT_COMMIT="37515cf56ba3349656049edbed89ffc6f6466f2d"
+ 
+ ffbuild_enabled() {
+     return 0
+diff --git a/builder/scripts.d/25-fribidi.sh b/builder/scripts.d/25-fribidi.sh
+index 1321135..58c3c39 100755
+--- a/builder/scripts.d/25-fribidi.sh
++++ b/builder/scripts.d/25-fribidi.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/fribidi/fribidi.git"
+-SCRIPT_COMMIT="5c85a174650ab8ef106ce85f13bcf2950d3fc65f"
++SCRIPT_COMMIT="15393e4937aa95bcf865d92143735746aeb654fa"
+ 
+ ffbuild_enabled() {
+     return 0
+diff --git a/builder/scripts.d/25-libxml2.sh b/builder/scripts.d/25-libxml2.sh
+index fc1474e..2c9097e 100755
+--- a/builder/scripts.d/25-libxml2.sh
++++ b/builder/scripts.d/25-libxml2.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/GNOME/libxml2.git"
+-SCRIPT_COMMIT="a7511af09f99995cdf81994db21f4eba564276b5"
++SCRIPT_COMMIT="96498992efa48d52b0e8b83058bd88dbdaf153c1"
+ 
+ ffbuild_enabled() {
+     return 0
+@@ -37,7 +37,10 @@ ffbuild_dockerbuild() {
+ }
+ 
+ ffbuild_configure() {
+-    echo --enable-libxml2
++    # Leyla: built for fontconfig, not for ffmpeg. ffmpeg uses it only for the
++    # DASH and IMF demuxers, which a crafted file can reach by content and
++    # Leyla never needs; libxml2 2.15.4 has open use-after-free CVEs.
++    echo --disable-libxml2
+ }
+ 
+ ffbuild_unconfigure() {
 diff --git a/builder/scripts.d/25-openssl.sh b/builder/scripts.d/25-openssl.sh
 index 829fe4c..21c4612 100755
 --- a/builder/scripts.d/25-openssl.sh
@@ -292,6 +343,45 @@ index 829fe4c..21c4612 100755
      return 0
  }
  
+diff --git a/builder/scripts.d/25-xz.sh b/builder/scripts.d/25-xz.sh
+index a0be2e0..e69f7d6 100755
+--- a/builder/scripts.d/25-xz.sh
++++ b/builder/scripts.d/25-xz.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/tukaani-project/xz.git"
+-SCRIPT_COMMIT="v5.8.3"
++SCRIPT_COMMIT="v5.8.5"
+ SCRIPT_TAGFILTER="v?.*.*"
+ 
+ ffbuild_enabled() {
+diff --git a/builder/scripts.d/45-harfbuzz.sh b/builder/scripts.d/45-harfbuzz.sh
+index 9fd9483..1c300a6 100755
+--- a/builder/scripts.d/45-harfbuzz.sh
++++ b/builder/scripts.d/45-harfbuzz.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/harfbuzz/harfbuzz.git"
+-SCRIPT_COMMIT="56feae4035bdd48f62ba2b8d8c16232d4d89b3a4"
++SCRIPT_COMMIT="ed51d202cfd0c29372d3ee056eb0dc715688a410"
+ 
+ ffbuild_enabled() {
+     return 0
+diff --git a/builder/scripts.d/45-libunibreak.sh b/builder/scripts.d/45-libunibreak.sh
+index 7d65b8a..0f1b7db 100755
+--- a/builder/scripts.d/45-libunibreak.sh
++++ b/builder/scripts.d/45-libunibreak.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/adah1972/libunibreak.git"
+-SCRIPT_COMMIT="3ce4bfa3129ff3738046a44a6db533d2ce25af2b"
++SCRIPT_COMMIT="ff24f284a567a006c183b3507b6c650d6ec68b94"
+ 
+ ffbuild_enabled() {
+     return 0
 diff --git a/builder/scripts.d/45-opencl.sh b/builder/scripts.d/45-opencl.sh
 index b39b2f3..f25d604 100755
 --- a/builder/scripts.d/45-opencl.sh
@@ -370,6 +460,19 @@ index 7bcb31f..a07ffda 100755
      [[ $TARGET == mac* ]] && return -1
      return 0
  }
+diff --git a/builder/scripts.d/50-amf.sh b/builder/scripts.d/50-amf.sh
+index 8522eb0..b9db0ff 100755
+--- a/builder/scripts.d/50-amf.sh
++++ b/builder/scripts.d/50-amf.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git"
+-SCRIPT_COMMIT="eadd00804d5f7e5cd8c85d540073198312870776"
++SCRIPT_COMMIT="57ee0cfb0e1a08d9041f77435653794c1b012be0"
+ 
+ ffbuild_enabled() {
+     [[ $TARGET == mac* ]] && return -1
 diff --git a/builder/scripts.d/50-chromaprint.sh b/builder/scripts.d/50-chromaprint.sh
 index 3af377f..dbc01ca 100755
 --- a/builder/scripts.d/50-chromaprint.sh
@@ -391,6 +494,19 @@ index 3af377f..dbc01ca 100755
      else
          echo "Libs.private: -framework Accelerate -lstdc++" >> "$FFBUILD_PREFIX"/lib/pkgconfig/libchromaprint.pc
      fi
+diff --git a/builder/scripts.d/50-dav1d.sh b/builder/scripts.d/50-dav1d.sh
+index aad4f1c..13a75c7 100755
+--- a/builder/scripts.d/50-dav1d.sh
++++ b/builder/scripts.d/50-dav1d.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://code.videolan.org/videolan/dav1d.git"
+-SCRIPT_COMMIT="54706fc6bc0cdecab7e9593974a4039cc038fca7"
++SCRIPT_COMMIT="6c7bee685677fd997a431302be4fea8ea4017606"
+ 
+ ffbuild_enabled() {
+     return 0
 diff --git a/builder/scripts.d/50-fdk-aac-stripped.sh b/builder/scripts.d/50-fdk-aac-stripped.sh
 index a363ff7..4ce1689 100755
 --- a/builder/scripts.d/50-fdk-aac-stripped.sh
@@ -430,6 +546,19 @@ index 0c27eaa..1297fd3 100755
      return 0
  }
  
+diff --git a/builder/scripts.d/50-libvpx.sh b/builder/scripts.d/50-libvpx.sh
+index adabb04..4c82a01 100755
+--- a/builder/scripts.d/50-libvpx.sh
++++ b/builder/scripts.d/50-libvpx.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://chromium.googlesource.com/webm/libvpx"
+-SCRIPT_COMMIT="1024874c5919305883187e2953de8fcb4c3d7fa6"
++SCRIPT_COMMIT="6df3ec34557879fff673706f4a1d9fbd0f3a6f0e"
+ 
+ ffbuild_enabled() {
+     return 0
 diff --git a/builder/scripts.d/50-libwebp.sh b/builder/scripts.d/50-libwebp.sh
 index 8d376b4..8335655 100755
 --- a/builder/scripts.d/50-libwebp.sh
@@ -469,8 +598,47 @@ index 8c70533..dbc21dc 100755
      return 0
  }
  
+diff --git a/builder/scripts.d/50-vaapi/40-libdrm.sh b/builder/scripts.d/50-vaapi/40-libdrm.sh
+index 4984979..0c4e113 100755
+--- a/builder/scripts.d/50-vaapi/40-libdrm.sh
++++ b/builder/scripts.d/50-vaapi/40-libdrm.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://gitlab.freedesktop.org/mesa/drm.git"
+-SCRIPT_COMMIT="6bfcfc725fbe0ece0918535556d61ee567b1ffff"
++SCRIPT_COMMIT="e984d448b8b17aab853369e6c203e53719f46de1"
+ 
+ ffbuild_enabled() {
+     [[ $TARGET != linux* ]] && return -1
+diff --git a/builder/scripts.d/50-x265.sh b/builder/scripts.d/50-x265.sh
+index f1cb7f5..29367a0 100755
+--- a/builder/scripts.d/50-x265.sh
++++ b/builder/scripts.d/50-x265.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/Multicorewareinc/x265.git"
+-SCRIPT_COMMIT="e9b88125dc21393b3fd8d68e98083bdfb89778a8"
++SCRIPT_COMMIT="8a37c0476b0399002f45c371bfafaea1c3176838"
+ 
+ ffbuild_enabled() {
+     [[ $VARIANT == lgpl* ]] && return -1
+diff --git a/builder/scripts.d/50-zvbi.sh b/builder/scripts.d/50-zvbi.sh
+index f429516..c71d1d6 100755
+--- a/builder/scripts.d/50-zvbi.sh
++++ b/builder/scripts.d/50-zvbi.sh
+@@ -1,7 +1,7 @@
+ #!/bin/bash
+ 
+ SCRIPT_REPO="https://github.com/zapping-vbi/zvbi.git"
+-SCRIPT_COMMIT="41477c97c8edf7a01f1594b2a95b94f0117eed21"
++SCRIPT_COMMIT="34bb6f660c5c1bacd4a66cc7b22311e4ca3c1ab5"
+ 
+ ffbuild_enabled() {
+     return 0
 diff --git a/builder/variants/defaults-gpl.sh b/builder/variants/defaults-gpl.sh
-index a54f174..b9f0b96 100755
+index a54f174..4069170 100755
 --- a/builder/variants/defaults-gpl.sh
 +++ b/builder/variants/defaults-gpl.sh
 @@ -1,4 +1,8 @@

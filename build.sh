@@ -18,8 +18,8 @@
 # the CI daemon (README.md); `ensure` then pushes what it finds there.
 set -euo pipefail
 
-JELLYFIN_TAG=v8.1.3-1
-JELLYFIN_COMMIT=253db2a7b0a8045c54ce68ce33d7f601229b1822
+JELLYFIN_TAG=v8.1.3-2
+JELLYFIN_COMMIT=7250de8375a4959ac1c25c139ce9789fdac199fb
 # debian:trixie, as jellyfin-ffmpeg's own `build` script sets it up: the
 # runtime image and the CI image are trixie, and the package's Depends name
 # that release's libraries.
@@ -30,19 +30,24 @@ REGISTRY="${CI_REGISTRY:-localhost:5000}"
 CPUS="${FFMPEG_BUILD_CPUS:-6}"
 WORK="${FFMPEG_BUILD_DIR:-$HOME/.cache/leyla-ffmpeg-build}"
 
+# Leyla's quilt patches, after jellyfin's series and in this order
+# (README.md): n8.1.4's fixes that apply on jellyfin's tree, then Leyla's
+# own. Every build adds the same list (build-static.sh and build-mac.sh read
+# it from here); 9000 is made from leyla-thumb/, the rest are files here
+# named without their number. The Windows-only 9003 is build-static.sh's.
+LEYLA_QUILT="8999-leyla-upstream-8.1.4.patch 9000-leyla-thumb.patch 9001-leyla-hls-grid-lead.patch 9002-leyla-restart-decode.patch 9004-leyla-tonemapx-hlg.patch 9005-leyla-tonemap-peak.patch 9006-leyla-tonemap-scene.patch"
+
 tag() {
   local hash
-  # The pins and the patch, not this script's prose: a comment edit must
+  # The pins and the patches, not this script's prose: a comment edit must
   # not cost a two-hour rebuild.
-  hash="$({ grep -E '^(JELLYFIN_|DISTRO=)' "$here/build.sh"; cat "$here/leyla.patch"; thumb_patch; cat "$here/leyla-hls-grid-lead.patch" "$here/leyla-restart-decode.patch"; } | sha256sum | cut -c1-12)"
+  hash="$({ grep -E '^(JELLYFIN_|DISTRO=|LEYLA_QUILT=)' "$here/build.sh"; cat "$here/leyla.patch"; leyla_quilt_inputs; } | sha256sum | cut -c1-12)"
   echo "${JELLYFIN_TAG#v}-$hash"
 }
 
-# `ffprobe -leyla_thumb` (leyla-thumb/), Leyla's keyframe thumbnailer, as
-# one more quilt patch at the end of jellyfin's series: it then lands on top
-# of their configure and fftools edits in both builds (this one and
-# build-static.sh, which pushes the same series). The C file stays a file
-# here, not a hunk inside a patch.
+# `ffprobe -leyla_thumb` (leyla-thumb/), Leyla's keyframe thumbnailer: the
+# C file stays a file here, not a hunk inside a patch, and this makes the
+# quilt patch of it.
 thumb_patch() {
   cat "$here/leyla-thumb/fftools.patch"
   printf -- '--- /dev/null\n+++ b/fftools/leyla_thumb.c\n@@ -0,0 +1,%d @@\n' \
@@ -50,26 +55,24 @@ thumb_patch() {
   sed 's/^/+/' "$here/leyla-thumb/leyla_thumb.c"
 }
 
-add_thumb() {
-  thumb_patch > "$1/debian/patches/9000-leyla-thumb.patch"
-  echo 9000-leyla-thumb.patch >> "$1/debian/patches/series"
+leyla_quilt_inputs() {
+  local q
+  for q in $LEYLA_QUILT; do
+    if [ "$q" = 9000-leyla-thumb.patch ]; then thumb_patch; else cat "$here/${q#*-}"; fi
+  done
 }
 
-# `-hls_grid_lead` (README.md): a restarted copy keeps the full run's cut
-# grid from any segment. In both builds (build-static.sh adds it too).
-add_grid_lead() {
-  cp "$here/leyla-hls-grid-lead.patch" "$1/debian/patches/9001-leyla-hls-grid-lead.patch"
-  echo 9001-leyla-hls-grid-lead.patch >> "$1/debian/patches/series"
-}
-
-# `-seek_at_pts` and `-skip_nonref_before` (README.md): a conversion
-# started or restarted mid-file reads from the keyframe at or before its
-# instant, not one before that, and decodes only the pictures before the
-# instant that later ones refer to. In both builds (build-static.sh adds it
-# too).
-add_restart_decode() {
-  cp "$here/leyla-restart-decode.patch" "$1/debian/patches/9002-leyla-restart-decode.patch"
-  echo 9002-leyla-restart-decode.patch >> "$1/debian/patches/series"
+# Appends LEYLA_QUILT to a jellyfin-ffmpeg tree's debian/patches/series.
+add_leyla_patches() {
+  local q
+  for q in $LEYLA_QUILT; do
+    if [ "$q" = 9000-leyla-thumb.patch ]; then
+      thumb_patch > "$1/debian/patches/$q"
+    else
+      cp "$here/${q#*-}" "$1/debian/patches/$q"
+    fi
+    echo "$q" >> "$1/debian/patches/series"
+  done
 }
 
 in_registry() { docker manifest inspect --insecure "$1" >/dev/null 2>&1; }
@@ -84,13 +87,15 @@ build_arch() {
     exit 1
   }
   git -C "$src" apply "$here/leyla.patch"
-  add_thumb "$src"
-  add_grid_lead "$src"
-  add_restart_decode "$src"
+  add_leyla_patches "$src"
   sed "s/DISTRO/$DISTRO/; s/BUILD_ARCHITECTURE/$arch/; s/GCC_RELEASE_VERSION/$GCC_VER/; \
        s/LLVM_RELEASE_VERSION/$LLVM_VER/; s/LLVMSPIRVLIB_RELEASE_VERSION/$LLVMSPIRVLIB_VER/" \
     "$src/Dockerfile.in" > "$src/Dockerfile"
-  docker build -q -t "leyla-ffmpeg-build-$arch" "$src"
+  # Fresh every time: the recipe installs packages at run time (xxd for
+  # libvmaf) from the apt lists this image's layers hold, and a layer cached
+  # from an earlier build named packages the mirror no longer has (404,
+  # 2026-12-11). A few minutes against the hour the compile takes.
+  docker build -q --pull --no-cache -t "leyla-ffmpeg-build-$arch" "$src"
   # The recipe runs `make -j$(nproc)`: --cpus is what keeps it off
   # production's cores.
   # No bind mount: in CI the daemon is dind, whose filesystem is not this

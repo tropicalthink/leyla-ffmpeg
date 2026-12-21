@@ -1,0 +1,19 @@
+--- a/libavfilter/vf_tonemapx.c
++++ b/libavfilter/vf_tonemapx.c
+@@ -547,8 +547,14 @@
+ static int hlg_eotf_bt2446b_enabled(enum AVColorTransferCharacteristic trc_src,
+                                     enum AVColorTransferCharacteristic trc_dst)
+ {
+-    return trc_src == AVCOL_TRC_ARIB_STD_B67 &&
+-           trc_dst != AVCOL_TRC_SMPTE2084;
++    /* Leyla: HLG is linearised as BT.2100 states for a 1000-nit display
++     * (system gamma 1.2) whatever the output. The BT.2446 Method B
++     * linearisation (a 291-nit display, gamma 1.03) was paired with the
++     * tone curve of a 1000-nit peak (ff_determine_signal_peak's HLG
++     * default), so it was compressed for highlights it never had: a 75 %
++     * HLG signal (reference white, 203 nits) came out at SDR luma 156
++     * where the same light coded in PQ comes out at 200. */
++    return 0;
+ }
+ 
+ static int compute_trc_luts(TonemapxContext *s, enum AVColorTransferCharacteristic trc_src,

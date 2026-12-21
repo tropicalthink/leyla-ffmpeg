@@ -7,8 +7,8 @@
  * it and answers with a JPEG, keeping files and decoders open between
  * requests. Nothing is written to disk.
  *
- * It is built into Leyla's ffmpeg (README.md) and links
- * libav*, which leyla-server must never do: this ffmpeg is a GPL build
+ * It is built into Leyla's ffmpeg (deploy/ffmpeg/README.md) and links
+ * libav*, which leyla-server must never do: Leyla's ffmpeg is a GPL build
  * and the server is not. A process boundary and this text protocol keep it
  * so. It lives inside ffprobe rather than beside it because a static build
  * links every codec into each program: a third 80 MB binary for one

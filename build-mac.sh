@@ -23,7 +23,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 eval "$(grep -E '^JELLYFIN_(TAG|COMMIT)=' "$here/build.sh")"
 # The patch helpers build.sh and build-static.sh share.
-eval "$(sed -n '/^thumb_patch() {/,/^}/p; /^add_thumb() {/,/^}/p; /^add_grid_lead() {/,/^}/p; /^add_restart_decode() {/,/^}/p' "$here/build.sh")"
+eval "$(grep '^LEYLA_QUILT=' "$here/build.sh"; sed -n '/^thumb_patch() {/,/^}/p; /^add_leyla_patches() {/,/^}/p' "$here/build.sh")"
 out="${1:-$HOME/leyla-ffmpeg-mac}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
@@ -41,7 +41,7 @@ xcrun -sdk macosx metal -v >/dev/null 2>&1 || {
 
 # Every make and ninja in jellyfin's builder runs `-j$(nproc)`, and macOS
 # has no nproc, so each would run `make -j`: as many jobs as there are
-# files, on a Mac that overheats and resets past 3 (CLAUDE.md). Here nproc
+# files. Here nproc
 # answers 3, as CARGO_BUILD_JOBS does for build.sh.
 mkdir -p "$work/bin"
 printf '#!/bin/sh\necho 3\n' > "$work/bin/nproc"
@@ -57,9 +57,7 @@ for arch in arm64 x86_64; do
     exit 1
   }
   git -C "$src" apply "$here/leyla-static.patch"
-  add_thumb "$src"
-  add_grid_lead "$src"
-  add_restart_decode "$src"
+  add_leyla_patches "$src"
   # ffmpeg's hardened toolchain passes `-z relro,-z now`, which Apple's
   # linker refuses as MinGW's did (build-static.sh); macOS's own defaults
   # keep PIE and the stack protector. The network stays off.
