@@ -1,141 +1,139 @@
+<p align="center"><a href="https://leyla.media"><img src="images/banner.png" alt="A film projector throwing its beam. Meanwhile, up in the booth: leyla-ffmpeg, the ffmpeg inside Leyla." width="860"></a></p>
+
 # leyla-ffmpeg
 
-FFmpeg 8.1 for media servers: the build that ships with
-[Leyla](https://leyla.media), a self-hosted media server, published as its
-corresponding source and usable on its own. It is
-[jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) v8.1.3-2 (pinned
-by tag and commit in `build.sh`), plus FFmpeg 8.1.4's fixes, plus the patches
-in this repository. Jellyfin's own patches are all kept: the `tonemapx`
-filter, the hardware filters and the bundled VAAPI and Quick Sync drivers.
+[Leyla](https://leyla.media) is your cinema at home: a media server for the
+films and shows you own. This is its projection booth. When a screen can't
+show a film as it is, this ffmpeg turns it into something the screen can, and
+the picture should still look the way it was meant to.
 
-## Why use it
+It is [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg)
+v8.1.3-2 underneath, with FFmpeg 8.1.4's fixes and Leyla's own patches on top.
+Much of what is good here is Jellyfin's and FFmpeg's work, and all of
+Jellyfin's patches are kept. Everything is here to read, build and reuse.
 
-- **Tone mapping that is right.** HDR to SDR with `tonemapx` (CPU) and
-  `tonemap_cuda` (NVIDIA) lands reference white where BT.2408 puts it, for
-  PQ and HLG alike, reads the film's own peak (MaxCLL, else the mastering
-  display), and gives the same picture on the CPU and the GPU. Upstream
-  jellyfin-ffmpeg 8.1.3 puts HLG reference white about a quarter too dark,
-  clips every film graded above 1000 nits, and its CUDA filter maps a
-  203-nit patch 49 code values darker than its CPU filter (numbers below).
-- **The same speed.** Decode, encode and filter CPU time within a few per
-  cent of jellyfin-ffmpeg and BtbN's FFmpeg-Builds on the same box (the
-  scoreboard below); speed comes from the same upstream code.
-- **Smaller and closed.** The static binary is 80 MB (jellyfin's 110 MB,
-  BtbN's 176 MB). No network code at all: `file`, `pipe`, `fd`, `concat`,
-  `data` and `subfile` are the only protocols, so a crafted file cannot
-  make it fetch anything. No XML demuxers (DASH, IMF). Built with
-  `--toolchain=hardened` (stack protector, `_FORTIFY_SOURCE`, PIE, full RELRO).
-- **Redistributable.** GPL-3.0-or-later with nothing non-free: no
-  `libfdk_aac`.
-- **Kept current.** FFmpeg's point-release fixes are carried on top of
-  jellyfin's tree (998 of 8.1.4's 1040 commits), every library is at its
-  newest release or has a written reason not to be (`pins-held.txt`), and a
-  weekly job checks for new releases and OSV.dev vulnerabilities at every
-  pinned commit (`pins.py check`). `pins.py sbom` writes a CycloneDX SBOM.
-- **Tested the way it is used.** `check.sh` tests a built binary for each
-  patch by its effect; `fuzz.sh` fuzzes the demuxers a media library feeds
-  it (17 formats, AddressSanitizer and UndefinedBehaviorSanitizer).
+## The right light
 
-## What it is not
+Most of our work went into one thing: HDR films on screens that aren't HDR.
+We measured where white lands after the conversion, and it was landing in the
+wrong place.
 
-No Vulkan, libplacebo or OpenCL (slower than `tonemapx` and `tonemap_cuda`
-for this job, measured below), no network protocols (it cannot read a URL),
-no DASH or IMF input, no Theora or WebP encoders (the decoders stay), no
-libopenmpt. If you need any of those, BtbN's builds or jellyfin-ffmpeg are
-the better choice.
+<p align="center"><img src="images/white.png" alt="The same film on two screens. Before: white at 161, about a quarter too dark. Now: white at 212, where it belongs." width="860"></p>
+
+<p align="center"><sub>HLG reference white, on a scale of 255. The film is drawn; the difference in brightness is the measured one.</sub></p>
+
+- **HLG video was too dark.** Many broadcasts and phone videos use HLG. White
+  came out at 161 and now comes out at 212, the same as in an HDR10 film.
+- **Bright films lost their highlights.** In a film graded to 4,000 nits,
+  everything above 1,000 was cut off. The film's own peak is now read, and
+  highlights keep rising all the way up to it.
+- **The graphics card and the processor disagreed.** On a file that doesn't
+  state its brightness, an NVIDIA card put white at 163 where the processor
+  put it at 212. On a GTX 1060 they now agree to within one step.
+
+The "before" is jellyfin-ffmpeg 8.1.3, measured on flat test patches.
+
+## Small, and shut in
+
+A media server opens files that came from anywhere, so this build can do less
+on purpose.
+
+- **No network.** It reads files and pipes and nothing else, so a crafted file
+  can't make it fetch anything. Only the separate `-helper` builds, for Leyla's
+  desktop app, can read over HTTP.
+- **One file.** The static Linux `ffmpeg` is about 80 MB. Jellyfin's is 110 MB and
+  BtbN's is 176 MB.
+- **Hardened.** Built with `--toolchain=hardened`, and `fuzz.sh` throws broken
+  files at the 17 formats a film library is made of.
+- **Watched.** `pins.py check` looks for new releases and known vulnerabilities
+  in every library it bundles. Anything held back is in `pins-held.txt` with
+  the reason.
+- **Free software.** GPL-3.0-or-later, with nothing non-free in it.
+
+## As fast as the others
+
+The speed comes from the same upstream code, so no build wins everywhere: ours
+is within about 10 % of the others on every line. CPU seconds, best of three on 6 cores of a busy
+machine, lower is better:
+
+| | Leyla | jellyfin-ffmpeg 8.1.3 | BtbN n8.1.4 | BtbN n9.1 |
+|---|---|---|---|---|
+| Decode HEVC 10-bit, 1080p | 12.0 | 12.0 | 11.9 | 11.0 |
+| Decode AV1, 1080p | 2.9 | 2.8 | 2.7 | 2.7 |
+| Encode x264 veryfast, 1080p | 37.4 | 34.8 | 34.0 | 35.6 |
+| Encode x265 fast, 1080p | 37.6 | 39.0 | 38.6 | 38.5 |
+| Encode SVT-AV1 preset 10, 1080p | 33.9 | 33.2 | 32.7 | 32.4 |
+| 4K HDR10 to 1080p SDR, `tonemapx` | 7.0 | 7.2 | no `tonemapx` | no `tonemapx` |
+
+The Leyla column is our previous build, 8.1.3-1. A later run of 8.1.3-2 beside
+it came out about the same. Since then `tonemapx` has been made 11 to 16 %
+cheaper on a Ryzen 7 3700X, with output identical to the bit.
+`scoreboard/run.sh` runs the whole table on your own machine.
+
+## Is it for you?
+
+**Take it** if you build a media server or a tool that converts films, and you
+want HDR to look right on ordinary screens. The tone-mapping patches also stand
+alone, for a jellyfin-ffmpeg build of your own.
+
+**Take [jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) or
+[BtbN's builds](https://github.com/BtbN/FFmpeg-Builds) instead** if you need
+to read from a URL, or need DASH input, Vulkan, libplacebo, OpenCL, or a build
+to download.
+
+There are no binaries here. The built one comes inside
+[Leyla](https://leyla.media/download).
+
+## Build it
+
+You need Docker, and one to two hours per architecture.
+
+```sh
+./build.sh images                 # Debian packages, amd64 and arm64
+./build-static.sh linux64 out/    # one static build: linux64, linuxarm64 or win64
+./check.sh <dir>                  # test what you built, patch by patch
+./tree.sh <dir>                   # only the patched source, to read or change
+```
+
+`build-mac.sh` makes the macOS build on a Mac, and `FFMPEG_BUILD_CPUS` limits
+how many cores the Debian build takes. Each tag here is one build,
+`v8.1.3-2-leyla.<hash>`, where the hash is the end of what `./build.sh tag`
+prints.
 
 ## Runs on
 
-- **Linux x86-64**, any CPU since the first x86-64 (baseline instruction set;
-  FFmpeg, x264, x265, dav1d and SVT-AV1 pick SSE, AVX2 or AVX-512 at run
-  time), as one static binary linked only against glibc, or as Debian trixie
-  packages.
-- **Linux aarch64** (ARMv8-A baseline): Raspberry Pi 4 and 5 on a 64-bit OS,
-  ARM servers and NAS boxes.
-- **Windows x86-64** and **macOS** (universal, built by hand) from the same
-  pins and patches.
-- **Hardware**: NVENC, NVDEC and CUDA filters (NVIDIA driver 550 or newer);
-  VA-API (Intel and AMD); Quick Sync through oneVPL; AMF (AMD on Windows);
-  V4L2 M2M (Raspberry Pi and other ARM boards); VideoToolbox (macOS). Only
-  NVIDIA has been measured on real hardware for this release; the others are
-  built and listed by `ffmpeg -hwaccels`, not yet run on a device.
+Linux on x86-64 and 64-bit ARM (a Raspberry Pi 4 or 5 included), Windows and
+macOS. NVIDIA, Intel, AMD, Raspberry Pi and Apple video hardware is built in.
+Only NVIDIA has been measured on a real card for this release, with driver 550
+or newer.
 
-## What differs from jellyfin-ffmpeg
+## Every patch
 
-| Change | Why |
+<details>
+<summary>What each one changes, and why</summary>
+
+| Patch | What it does |
 |---|---|
-| FFmpeg 8.1.4's fixes (`leyla-upstream-8.1.4.patch`, quilt 8999) | jellyfin-ffmpeg v8.1.3-2 is FFmpeg 8.1.3, and its patches do not apply on 8.1.4 (12 conflict). So the other way round: jellyfin's series first, then the 998 of 8.1.4's 1040 commits that apply on top, nearly all bounds and overflow checks in decoders, demuxers and filters. The 42 left out touch files jellyfin rewrites and are named in the patch header; `upstream-backports.sh` remakes it for the next point release. |
-| `tonemapx` maps HLG as BT.2100 states (`leyla-tonemapx-hlg.patch`, quilt 9004) | Upstream linearises HLG for a 291-nit display (BT.2446 Method B) and then compresses it as from 1000 nits: HLG reference white (75 %) at SDR luma 161 of 255 full range, where the same light coded as PQ lands at 212. Now 212. |
-| Tone mappers read the film's peak and agree (`leyla-tonemap-peak.patch`, quilt 9005) | `tonemapx` set a 1000-nit peak at init and so never read MaxCLL: a 4000-nit film had everything above 1000 nits clipped, and with BT.2390 a 4000-nit highlight came out darker (223) than a 1000-nit one (255). `tonemap_cuda` took PQ without metadata as 10000 nits (203 nits at 163 where `tonemapx` gives 212) and had the HLG fault above. After: both read MaxCLL (a 4000-nit file's peak 19.70 in reference-white units, was 4.93), and on a GTX 1060 they agree within one code value on every patch. |
-| Tone mapping by scene, reference white held (`leyla-tonemap-scene.patch`, quilt 9006) | Stating the real peak keeps highlights rising but darkened everything else: under a 4000-nit peak BT.2390 put a 203-nit patch at 183 instead of 212. Now `bt2390` holds reference white (`anchor=203`, 0 for the old curve): below it the curve is BT.2390's for a 1000-nit grade whatever the peak; above it a concave shoulder reaches SDR white exactly at the peak (4000-nit peak: 1000, 2000, 4000 nits at 245, 250, 253; 203 nits at 212). `peak` can change while running (`sendcmd`, scene by scene), `dynamic` reads Dolby Vision L1 and HDR10+ per frame, and the new `hdrmeasure` filter measures each frame's peak, maximum, mean and a cut score as the tone mappers see them. |
-| `tonemapx`'s AVX2 kernel does less work (`leyla-tonemapx-avx.patch`, quilt 9007) | It remade its constants for every eight pixels and took lookup indices out of their vectors one lane at a time. Now once per frame, and through memory: 11 to 16 % less CPU on a Ryzen 7 3700X, output bit for bit the same. |
-| `ffprobe -leyla_thumb` (`leyla-thumb/`, quilt 9000) | A long-lived scrub-preview helper: decodes one keyframe and answers with a JPEG over stdin and stdout. A mode of `ffprobe`, so a static build links every codec once. |
-| `-hls_grid_lead` (quilt 9001) | Sets the HLS muxer's cut grid back from a pass's first picture, so a copy restarted at any boundary cuts where the full run did. |
-| `-seek_at_pts` and `-skip_nonref_before` (quilt 9002) | A conversion restarted mid-file decodes less preroll; pictures from the instant on are identical. |
-| `vpp_amf` HDR to SDR (quilt 9003, Windows) | AMD's `vpp_amf` tone-maps on the GPU after a d3d11va decode. |
-| No `libfdk_aac`, no network, `--toolchain=hardened`, no libxml2 in FFmpeg, no Vulkan, libplacebo or OpenCL | Above. |
-| zvbi 0.2.46 | CVE-2026-110654 (an out-of-bounds write in libzvbi's teletext decoder, through 0.2.45). Debian trixie ships 0.2.44. |
-| Newest library releases | libxml2 2.15.4, fribidi 1.0.18, FreeType 2.15.0, HarfBuzz 15.2.0, libunibreak 8.0.1, chromaprint 1.6.2, dav1d 1.5.5, libdrm 2.4.134, AMF 1.5.3, xz 5.8.5, libvpx 1.17.0. nv-codec-headers stays on n12 (n13 needs NVIDIA driver 570). |
-| `-Jellyfin-Layla` version suffix | `ffmpeg -version` says which build is running. |
+| `leyla-upstream-8.1.4.patch` | FFmpeg 8.1.4's fixes on Jellyfin's 8.1.3 tree: the 998 of its 1040 commits that apply. The 42 left out touch files Jellyfin rewrites and are named in the patch. `upstream-backports.sh` remakes it for the next release. |
+| `leyla-tonemapx-hlg.patch` | `tonemapx` read HLG as if made for a 291-nit display, then compressed it as from 1000 nits. It now follows BT.2100: 75 % HLG at 212, was 161. |
+| `leyla-tonemap-peak.patch` | `tonemapx` never read MaxCLL, because its peak was already set to 1000 nits. `tonemap_cuda` took PQ with no metadata as 10000 nits and had the HLG fault too. Both now read the stated peak, and agree. |
+| `leyla-tonemap-scene.patch` | Holds reference white at 212 whatever the film's peak (`anchor`, 203 nits by default), with a shoulder above it that reaches SDR white at the peak. `peak` can change while running, `dynamic` reads Dolby Vision L1 and HDR10+ frame by frame, and the new `hdrmeasure` filter measures each frame's light. |
+| `leyla-tonemapx-avx.patch` | The AVX2 kernel makes its constants once per frame instead of for every eight pixels. Same output, less work. |
+| `leyla-vpp-amf-hdr.patch` | HDR to SDR on AMD cards under Windows, through `vpp_amf`. |
+| `leyla-hls-grid-lead.patch` | `-hls_grid_lead`: an HLS copy restarted anywhere cuts where the full run would have. |
+| `leyla-restart-decode.patch` | `-seek_at_pts` and `-skip_nonref_before`: a conversion restarted mid-film decodes less before its first picture. |
+| `leyla-thumb/` | `ffprobe -leyla_thumb`: a small helper that stays open and answers with one keyframe as a JPEG, for the pictures over a scrub bar. |
+| `leyla.patch`, `leyla-static.patch` | The build recipes: no `libfdk_aac`, network, Vulkan, libplacebo or OpenCL, and current libraries. |
 
-## Scoreboard
+</details>
 
-`scoreboard/run.sh` runs the same workloads on every build in one container
-and writes a table (`scoreboard/scoreboard.py report`). From the run against
-the previous release (8.1.3-1; 6 cores, a busy host, best of 3), CPU
-seconds:
-
-| workload | Leyla | jellyfin-ffmpeg 8.1.3 | BtbN n8.1.4 | BtbN n9.1 |
-|---|---|---|---|---|
-| decode HEVC 10-bit 1080p | 12.0 | 12.0 | 11.9 | 11.0 |
-| decode AV1 1080p | 2.9 | 2.8 | 2.7 | 2.7 |
-| x264 veryfast 1080p | 37.4 | 34.8 | 34.0 | 35.6 |
-| x265 fast 1080p | 37.6 | 39.0 | 38.6 | 38.5 |
-| SVT-AV1 preset 10 1080p | 33.9 | 33.2 | 32.7 | 32.4 |
-| 4K HDR10 to 1080p SDR, tonemapx | 7.0 | 7.2 | (no tonemapx) | (no tonemapx) |
-| ffprobe -version, ms (static build) | 4.9 | 5.9 | 15.6 | 15.5 |
-| static ffmpeg binary, MB | 80 | 110 | 176 | 179 |
-
-Picture (full-range 8-bit Y' of flat patches, Leyla's `tonemapx` line; 212 is
-SDR reference white): HLG 75 % 161 in jellyfin-ffmpeg 8.1.3 and Leyla's
-8.1.3-1, 212 in this release; PQ 203 nits 212 in all three; on the GPU
-(`tonemap_cuda`, GTX 1060) PQ 203 nits 163 before and 212 now.
-
-For HDR to SDR on an NVIDIA GTX 1060, 5 s of 4K HDR10 HEVC to 1080p:
-`tonemapx` 1.53 s (9.5 CPU s), `tonemap_cuda` after NVDEC 1.33 s (0.55 CPU
-s), BtbN's `libplacebo` on Vulkan 2.86 s after a software decode and 5.27 s
-after NVDEC.
-
-## Downloads
-
-This repository holds the source: the patches, the pins and the scripts that
-fetch and build everything else. There are no binaries here; the built ffmpeg
-comes inside [Leyla's downloads](https://leyla.media/download). Each tag is
-one build, `v8.1.3-2-leyla.<hash>`, where the hash is the end of what
-`build.sh tag` prints. Check a binary you built with `./check.sh <dir>`.
-
-## Building
-
-- `build.sh images` builds the Debian packages (amd64 and arm64) and a
-  source image; `build.sh tag` prints the tag a build is named by.
-- `build-static.sh <linux64|linuxarm64|win64> <out>` runs jellyfin-ffmpeg's
-  portable builder with `leyla-static.patch`.
-- `build-mac.sh` builds the macOS universal binary on a Mac.
-- `tree.sh <dir> [deb|static]` makes the exact source a build compiles,
-  every patch applied without fuzz, for reading or patching.
-- `guard.sh <command>` runs a build and stops it if the disk runs low.
-
-Builds take one to two hours per architecture and need Docker. Set
-`FFMPEG_BUILD_CPUS` to limit the compile.
-
-## Upstream
-
-The tone-mapping faults are jellyfin-ffmpeg's and FFmpeg's; the patches here
-are written to be offered upstream. `pins.py` and the weekly upkeep job keep
-the pins honest: `pins.py outdated`, `pins.py cve`, `pins.py sbom`.
+The tone-mapping faults are in the upstream projects, and these patches are
+written so they can be offered there.
 
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`). FFmpeg's own licence texts apply to FFmpeg's
-code. Leyla's server is a separate program that runs this FFmpeg as a child
+GPL-3.0-or-later (`LICENSE`); FFmpeg's own licence texts apply to FFmpeg's
+code. Leyla's server is a separate program that runs this ffmpeg as a child
 process and talks to it over pipes.
+
+<p align="center"><a href="https://leyla.media">Leyla</a>. A thousand nights, and one more.</p>
