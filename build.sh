@@ -11,7 +11,7 @@
 #   deploy/ffmpeg/build.sh ensure [arch..]   # push them unless the registry has them
 #
 # The tag is the jellyfin-ffmpeg version plus a hash of the pins and the
-# patch, so changing either names a new image. ci.yml's ci-image job runs
+# patch, so changing either names a new image. rust.yml's ci-image job runs
 # `ensure`: seconds when the registry has the tag. A first build takes one
 # to two hours per architecture, held to $FFMPEG_BUILD_CPUS cores beside
 # production, so on a bump build `images` first and load them into
@@ -35,7 +35,7 @@ WORK="${FFMPEG_BUILD_DIR:-$HOME/.cache/leyla-ffmpeg-build}"
 # own. Every build adds the same list (build-static.sh and build-mac.sh read
 # it from here); 9000 is made from leyla-thumb/, the rest are files here
 # named without their number. The Windows-only 9003 is build-static.sh's.
-LEYLA_QUILT="8999-leyla-upstream-8.1.4.patch 9000-leyla-thumb.patch 9001-leyla-hls-grid-lead.patch 9002-leyla-restart-decode.patch 9004-leyla-tonemapx-hlg.patch 9005-leyla-tonemap-peak.patch 9006-leyla-tonemap-scene.patch"
+LEYLA_QUILT="8999-leyla-upstream-8.1.4.patch 9000-leyla-thumb.patch 9001-leyla-hls-grid-lead.patch 9002-leyla-restart-decode.patch 9004-leyla-tonemapx-hlg.patch 9005-leyla-tonemap-peak.patch 9006-leyla-tonemap-scene.patch 9007-leyla-tonemapx-avx.patch"
 
 tag() {
   local hash
@@ -144,7 +144,7 @@ case "$cmd" in
   ensure)
     if in_registry "$image" && in_registry "$source_image"; then
       # On this daemon too: the image builds that copy the package out of
-      # it (docker-build, the CI images) run with no registry login.
+      # it (the server images, the CI images) run with no registry login.
       docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image"
       echo "$image is in the registry"
       exit 0

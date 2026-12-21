@@ -15,7 +15,7 @@
 #
 # A static build takes hours, so it is built (build-static.sh, one
 # target at a time, never beside CI), packed with `images` and loaded into
-# the CI daemon (README.md); ci.yml's ci-image job runs `ensure`, which
+# the CI daemon (README.md); rust.yml's ci-image job runs `ensure`, which
 # pushes what it finds there with CI's registry login. The tag hashes the
 # pins, leyla-static.patch and the target list, so a patch edit or a new
 # target names a new image and the release jobs fail until it is built.

@@ -1,0 +1,436 @@
+Leyla: tonemapx's AVX2 kernel, the same output for less work.
+
+tonemap_int32x8_avx, which maps eight pixels, is called four times for
+every 16x2 block of every frame, and each call converted the nine double
+entries of the primaries matrix (and, with desat, the luma coefficients
+and an av_q2d division each) to float again, and moved every lookup index
+out of its vector one lane at a time (vextracti128 and vpextrd, 56 times
+for eight pixels). The constants are now made once per frame call, the
+indices go through memory with four stores and plain loads, and the kernel
+is inlined into its callers.
+
+Every value is the same float in the same operation order, so the output
+is bit for bit what it was: framemd5 identical on two HDR10 films for
+yuv420p, yuv420p10le, nv12 and p010le out, with desat, and full range.
+Measured on a Ryzen 7 3700X (Zen 2), one core, 20 s of 1920x804 HDR10:
+tonemapx 11 to 16% less CPU.
+
+AVX2 gathers (_mm256_i32gather_ps, one per table and eight pixels) were
+tried first and are slower on Zen 2, where a gather is microcoded: the
+same films took 0 to 8% more CPU.
+
+diff -ruN a/libavfilter/x86/vf_tonemapx_intrin_avx.c b/libavfilter/x86/vf_tonemapx_intrin_avx.c
+--- a/libavfilter/x86/vf_tonemapx_intrin_avx.c
++++ b/libavfilter/x86/vf_tonemapx_intrin_avx.c
+@@ -312,13 +312,38 @@
+     *tx8 = _mm256_shuffle_ps(tmp5, tmp7, _MM_SHUFFLE(1, 0, 1, 0));
+ }
+ 
+-X86_64_V3 static inline void tonemap_int32x8_avx(__m256i r_in, __m256i g_in, __m256i b_in,
++// Per-frame constants of tonemap_int32x8_avx, made once per frame call
++// rather than for every eight pixels (each call converted the nine
++// double matrix entries and the luma coefficients to float again).
++// The values are the same floats, so the output is bit for bit the same.
++typedef struct TonemapAvxConsts {
++    __m256 rgb2rgb[3][3];
++    __m256 luma[3];
++    __m256 desat;
++    int passthrough;
++    int desaturate;
++} TonemapAvxConsts;
++
++X86_64_V3 static inline void tonemap_avx_consts(TonemapAvxConsts *k, const struct TonemapIntParams *params)
++{
++    k->passthrough = params->rgb2rgb_passthrough;
++    k->desaturate = params->desat > 0;
++    if (!k->passthrough)
++        for (int i = 0; i < 3; i++)
++            for (int j = 0; j < 3; j++)
++                k->rgb2rgb[i][j] = _mm256_set1_ps((float)(*params->rgb2rgb_coeffs)[i][j]);
++    if (k->desaturate) {
++        k->luma[0] = _mm256_set1_ps((float)av_q2d(params->coeffs->cr));
++        k->luma[1] = _mm256_set1_ps((float)av_q2d(params->coeffs->cg));
++        k->luma[2] = _mm256_set1_ps((float)av_q2d(params->coeffs->cb));
++        k->desat = _mm256_set1_ps((float)params->desat);
++    }
++}
++
++X86_64_V3 static av_always_inline void tonemap_int32x8_avx(__m256i r_in, __m256i g_in, __m256i b_in,
+                                                  int16_t *r_out, int16_t *g_out, int16_t *b_out,
+-                                                 float *lin_lut, float *tonemap_lut, uint16_t *delin_lut,
+-                                                 const AVLumaCoefficients *coeffs,
+-                                                 const AVLumaCoefficients *ocoeffs, double desat,
+-                                                 double (*rgb2rgb)[3][3],
+-                                                 int rgb2rgb_passthrough)
++                                                 const float *lin_lut, const float *tonemap_lut, const uint16_t *delin_lut,
++                                                 const TonemapAvxConsts *k)
+ {
+     __m256i sig8;
+     __m256 mapvalx8, r_linx8, g_linx8, b_linx8;
+@@ -336,56 +361,55 @@
+ 
+     sig8 = _mm256_max_epi32(r, _mm256_max_epi32(g, b));
+ 
+-#define LOAD_LUT(i) mapval8[i] = tonemap_lut[_mm256_extract_epi32(sig8, i)]; \
+-r_lin8[i] = lin_lut[_mm256_extract_epi32(r, i)];                             \
+-g_lin8[i] = lin_lut[_mm256_extract_epi32(g, i)];                             \
+-b_lin8[i] = lin_lut[_mm256_extract_epi32(b, i)];
+-
+-    LOAD_LUT(0)
+-    LOAD_LUT(1)
+-    LOAD_LUT(2)
+-    LOAD_LUT(3)
+-    LOAD_LUT(4)
+-    LOAD_LUT(5)
+-    LOAD_LUT(6)
+-    LOAD_LUT(7)
+-
+-#undef LOAD_LUT
+-
++    // The indices go through memory once, four stores, and each lookup is
++    // two plain loads: cheaper than extracting each lane on its own.
++    {
++        int32_t idx[4][8];
++        _mm256_storeu_si256((__m256i *)idx[0], sig8);
++        _mm256_storeu_si256((__m256i *)idx[1], r);
++        _mm256_storeu_si256((__m256i *)idx[2], g);
++        _mm256_storeu_si256((__m256i *)idx[3], b);
++        for (int i = 0; i < 8; i++) {
++            mapval8[i] = tonemap_lut[idx[0][i]];
++            r_lin8[i] = lin_lut[idx[1][i]];
++            g_lin8[i] = lin_lut[idx[2][i]];
++            b_lin8[i] = lin_lut[idx[3][i]];
++        }
++    }
+     mapvalx8 = _mm256_loadu_ps(mapval8);
+     r_linx8 = _mm256_loadu_ps(r_lin8);
+     g_linx8 = _mm256_loadu_ps(g_lin8);
+     b_linx8 = _mm256_loadu_ps(b_lin8);
+ 
+-    if (!rgb2rgb_passthrough) {
++    if (!k->passthrough) {
+         __m256 r_tmpx8, g_tmpx8, b_tmpx8;
+ 
+-        r_tmpx8 = _mm256_mul_ps(r_linx8, _mm256_set1_ps((float)(*rgb2rgb)[0][0]));
+-        r_tmpx8 = _mm256_fmadd_ps(g_linx8, _mm256_set1_ps((float)(*rgb2rgb)[0][1]), r_tmpx8);
+-        r_tmpx8 = _mm256_fmadd_ps(b_linx8, _mm256_set1_ps((float)(*rgb2rgb)[0][2]), r_tmpx8);
+-
+-        g_tmpx8 = _mm256_mul_ps(g_linx8, _mm256_set1_ps((float)(*rgb2rgb)[1][1]));
+-        g_tmpx8 = _mm256_fmadd_ps(r_linx8, _mm256_set1_ps((float)(*rgb2rgb)[1][0]), g_tmpx8);
+-        g_tmpx8 = _mm256_fmadd_ps(b_linx8, _mm256_set1_ps((float)(*rgb2rgb)[1][2]), g_tmpx8);
+-
+-        b_tmpx8 = _mm256_mul_ps(b_linx8, _mm256_set1_ps((float)(*rgb2rgb)[2][2]));
+-        b_tmpx8 = _mm256_fmadd_ps(r_linx8, _mm256_set1_ps((float)(*rgb2rgb)[2][0]), b_tmpx8);
+-        b_tmpx8 = _mm256_fmadd_ps(g_linx8, _mm256_set1_ps((float)(*rgb2rgb)[2][1]), b_tmpx8);
++        r_tmpx8 = _mm256_mul_ps(r_linx8, k->rgb2rgb[0][0]);
++        r_tmpx8 = _mm256_fmadd_ps(g_linx8, k->rgb2rgb[0][1], r_tmpx8);
++        r_tmpx8 = _mm256_fmadd_ps(b_linx8, k->rgb2rgb[0][2], r_tmpx8);
++
++        g_tmpx8 = _mm256_mul_ps(g_linx8, k->rgb2rgb[1][1]);
++        g_tmpx8 = _mm256_fmadd_ps(r_linx8, k->rgb2rgb[1][0], g_tmpx8);
++        g_tmpx8 = _mm256_fmadd_ps(b_linx8, k->rgb2rgb[1][2], g_tmpx8);
++
++        b_tmpx8 = _mm256_mul_ps(b_linx8, k->rgb2rgb[2][2]);
++        b_tmpx8 = _mm256_fmadd_ps(r_linx8, k->rgb2rgb[2][0], b_tmpx8);
++        b_tmpx8 = _mm256_fmadd_ps(g_linx8, k->rgb2rgb[2][1], b_tmpx8);
+ 
+         r_linx8 = r_tmpx8;
+         g_linx8 = g_tmpx8;
+         b_linx8 = b_tmpx8;
+     }
+ 
+-    if (desat > 0) {
++    if (k->desaturate) {
+         __m256 eps_x8 = _mm256_set1_ps(FLOAT_EPS);
+-        __m256 desat8 = _mm256_set1_ps((float)desat);
++        __m256 desat8 = k->desat;
+         __m256 luma8 = _mm256_set1_ps(0);
+         __m256 overbright8;
+ 
+-        luma8 = _mm256_fmadd_ps(r_linx8, _mm256_set1_ps((float)av_q2d(coeffs->cr)), luma8);
+-        luma8 = _mm256_fmadd_ps(g_linx8, _mm256_set1_ps((float)av_q2d(coeffs->cg)), luma8);
+-        luma8 = _mm256_fmadd_ps(b_linx8, _mm256_set1_ps((float)av_q2d(coeffs->cb)), luma8);
++        luma8 = _mm256_fmadd_ps(r_linx8, k->luma[0], luma8);
++        luma8 = _mm256_fmadd_ps(g_linx8, k->luma[1], luma8);
++        luma8 = _mm256_fmadd_ps(b_linx8, k->luma[2], luma8);
+         overbright8 = _mm256_div_ps(_mm256_max_ps(_mm256_sub_ps(luma8, desat8), eps_x8), _mm256_max_ps(luma8, eps_x8));
+         r_linx8 = _mm256_fnmadd_ps(r_linx8, overbright8, r_linx8);
+         r_linx8 = _mm256_fmadd_ps(luma8, overbright8, r_linx8);
+@@ -415,20 +439,17 @@
+     bx8 = _mm256_min_epi32(bx8, upper_bound);
+     bx8 = _mm256_max_epi32(bx8, zerox8);
+ 
+-#define SAVE_COLOR(i) r_out[i] = delin_lut[_mm256_extract_epi32(rx8, i)]; \
+-g_out[i] = delin_lut[_mm256_extract_epi32(gx8, i)];                       \
+-b_out[i] = delin_lut[_mm256_extract_epi32(bx8, i)];
+-
+-    SAVE_COLOR(0)
+-    SAVE_COLOR(1)
+-    SAVE_COLOR(2)
+-    SAVE_COLOR(3)
+-    SAVE_COLOR(4)
+-    SAVE_COLOR(5)
+-    SAVE_COLOR(6)
+-    SAVE_COLOR(7)
+-
+-#undef SAVE_COLOR
++    {
++        int32_t idx[3][8];
++        _mm256_storeu_si256((__m256i *)idx[0], rx8);
++        _mm256_storeu_si256((__m256i *)idx[1], gx8);
++        _mm256_storeu_si256((__m256i *)idx[2], bx8);
++        for (int i = 0; i < 8; i++) {
++            r_out[i] = delin_lut[idx[0][i]];
++            g_out[i] = delin_lut[idx[1][i]];
++            b_out[i] = delin_lut[idx[2][i]];
++        }
++    }
+ }
+ #endif // ENABLE_TONEMAPX_AVX_INTRINSICS
+ 
+@@ -440,6 +461,7 @@
+                                              const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint8_t *rdsty = dsty;
+     uint8_t *rdstu = dstu;
+     uint8_t *rdstv = dstv;
+@@ -493,6 +515,7 @@
+     __m256 lx8, mx8, sx8;
+     __m256 rx8a, gx8a, bx8a, rx8b, gx8b, bx8b;
+     __m256 y0x8af, y0x8bf, y1x8af, y1x8bf, ux8af, ux8bf, vx8af, vx8bf;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0] * 2, dstu += dstlinesize[1], dstv += dstlinesize[2],
+                        srcy += srclinesize[0], srcu += srclinesize[1] / 2, srcv += srclinesize[2] / 2) {
+@@ -626,20 +649,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
+@@ -767,6 +786,7 @@
+                                                const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint16_t *rdsty = dsty;
+     uint16_t *rdstu = dstu;
+     uint16_t *rdstv = dstv;
+@@ -820,6 +840,7 @@
+     __m256 lx8, mx8, sx8;
+     __m256 rx8a, gx8a, bx8a, rx8b, gx8b, bx8b;
+     __m256 y0x8af, y0x8bf, y1x8af, y1x8bf, ux8af, ux8bf, vx8af, vx8bf;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0], dstu += dstlinesize[1] / 2, dstv += dstlinesize[1] / 2,
+                        srcy += srclinesize[0], srcu += srclinesize[1] / 2, srcv += srclinesize[1] / 2) {
+@@ -953,20 +974,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
+@@ -1387,6 +1404,7 @@
+                                                const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint8_t *rdsty = dsty;
+     uint8_t *rdstu = dstu;
+     uint8_t *rdstv = dstv;
+@@ -1446,6 +1464,7 @@
+     __m256i r1oax8, r1obx8, g1oax8, g1obx8, b1oax8, b1obx8;
+     __m256i y1oax8, y1obx8;
+     __m256i uox8, vox8, ravgx8, gavgx8, bavgx8;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0] * 2, dstu += dstlinesize[1], dstv += dstlinesize[2],
+                        srcy += srclinesize[0], srcu += srclinesize[1] / 2, srcv += srclinesize[2] / 2) {
+@@ -1547,20 +1566,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
+@@ -1688,6 +1703,7 @@
+                                                  const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint16_t *rdsty = dsty;
+     uint16_t *rdstu = dstu;
+     uint16_t *rdstv = dstv;
+@@ -1746,6 +1762,7 @@
+     __m256i r1oax8, r1obx8, g1oax8, g1obx8, b1oax8, b1obx8;
+     __m256i y1oax8, y1obx8;
+     __m256i uox8, vox8, ravgx8, gavgx8, bavgx8;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0], dstu += dstlinesize[1] / 2, dstv += dstlinesize[1] / 2,
+                        srcy += srclinesize[0], srcu += srclinesize[1] / 2, srcv += srclinesize[1] / 2) {
+@@ -1847,20 +1864,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
+@@ -1986,6 +1999,7 @@
+                                              const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint8_t *rdsty = dsty;
+     uint8_t *rdstuv = dstuv;
+     const uint16_t *rsrcy = srcy;
+@@ -2043,6 +2057,7 @@
+     __m256i r1oax8, r1obx8, g1oax8, g1obx8, b1oax8, b1obx8;
+     __m256i y1oax8, y1obx8, uvoax8, uvobx8, uvox16;
+     __m256i uox8, vox8, ravgx8, gavgx8, bavgx8;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0] * 2, dstuv += dstlinesize[1],
+                        srcy += srclinesize[0], srcuv += srclinesize[1] / 2) {
+@@ -2149,20 +2164,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
+@@ -2285,6 +2296,7 @@
+                                              const struct TonemapIntParams *params)
+ {
+ #ifdef ENABLE_TONEMAPX_AVX_INTRINSICS
++    TonemapAvxConsts tmk;
+     uint16_t *rdsty = dsty;
+     uint16_t *rdstuv = dstuv;
+     const uint16_t *rsrcy = srcy;
+@@ -2342,6 +2354,7 @@
+     __m256i r1oax8, r1obx8, g1oax8, g1obx8, b1oax8, b1obx8;
+     __m256i y1oax8, y1obx8, uvoax8, uvobx8, uvox16;
+     __m256i uox8, vox8, ravgx8, gavgx8, bavgx8;
++    tonemap_avx_consts(&tmk, params);
+     for (; height > 1; height -= 2,
+                        dsty += dstlinesize[0], dstuv += dstlinesize[1] / 2,
+                        srcy += srclinesize[0], srcuv += srclinesize[1] / 2) {
+@@ -2448,20 +2461,16 @@
+ 
+             tonemap_int32x8_avx(r0x8a, g0x8a, b0x8a, r, g, b,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8a, g1x8a, b1x8a, r1, g1, b1,
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r0x8b, g0x8b, b0x8b, &r[8], &g[8], &b[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+             tonemap_int32x8_avx(r1x8b, g1x8b, b1x8b, &r1[8], &g1[8], &b1[8],
+                                 params->lin_lut, params->tonemap_lut, params->delin_lut,
+-                                params->coeffs, params->ocoeffs, params->desat, params->rgb2rgb_coeffs,
+-                                params->rgb2rgb_passthrough);
++                                &tmk);
+ 
+             r0ox16 = _mm256_lddqu_si256((const __m256i_u *)r);
+             g0ox16 = _mm256_lddqu_si256((const __m256i_u *)g);
